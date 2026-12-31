@@ -17,7 +17,7 @@ https://github.com/user-attachments/assets/f1f71a75-1eca-4647-89ce-406ed2c63c6b
 ## Features
 
 - Search code references for strings, types, integer constants (e.g. resource IDs), methods, and fields across every DEX in an APK (including single-pass multi-anchor queries and multi-APK `findrefs-batch`).
-- Locate and decompile one class, selected methods (`--method`), or a class skeleton (`--skeleton`) directly from an APK.
+- Locate and decompile one class, selected methods (`--method`, optionally with `--no-fields`), or a class skeleton (`--skeleton`) directly from an APK.
 - List classes (with `--prefix`, `--filter`, and `--no-lambda`) and defined methods, compare class sets across two APKs (`diffclass`), and decode `AndroidManifest.xml` or any binary XML entry (`getxml`) with `resources.arsc` ID resolution.
 - Export pseudocode for every class in an APK with the public API of [MG1937/radguard](https://github.com/MG1937/radguard).
 - Handle multi-DEX APKs and DEX 041 logical containers.
@@ -65,7 +65,7 @@ On Windows, the executable name is `rust_ASC.exe`.
 
 ## Command Line Usage
 
-Thread control is consistent across `getclass`, `listclass`, `listmethod`, `liststring`, `findrefs`, and `export`:
+Thread control is consistent across `getclass`, `listclass`, `listmethod`, `liststring`, `diffclass`, `findrefs`, `findrefs-batch`, and `export`:
 
 - Use only `--thread <N>`.
 - Put `--thread` immediately after the subcommand.
@@ -101,7 +101,7 @@ rust_ASC findrefs --thread 10 app.apk method notify --class poc --fuzzy-class
 
 # Decompile one or multiple classes, only selected methods, or a signature-only skeleton.
 rust_ASC getclass --thread 10 --debug app.apk com.example.Main
-rust_ASC getclass --method onCreate --method onResume app.apk com.example.Main
+rust_ASC getclass --method onCreate --method onResume --no-fields app.apk com.example.Main
 rust_ASC getclass --skeleton app.apk com.example.Main
 rust_ASC getclass --thread 10 app.apk com.example.Main com.example.Second
 rust_ASC getclass --thread 10 --classes-file classes.txt app.apk
@@ -137,13 +137,13 @@ rust_ASC export --prefix com.example app.apk output
 rust_ASC export --classes-file classes.txt app.apk output
 ```
 
-`getclass` accepts one or more class names on the command line and/or `--classes-file <file>` (one class per line, `#` comments allowed). Use repeatable `--method <name>` to decompile only specific methods, or `--skeleton` to emit class headers, fields, and method signatures without lowering method bodies (mutually exclusive with `--method`). Passing `--json` always emits a JSON array where each element includes `class`, `status`, `dex`, `source`, and `member_references` (`start`, `end`, `kind`, `class`, `name`, `descriptor`, `declaration`, `synthetic`).
+`getclass` accepts one or more class names on the command line and/or `--classes-file <file>` (one class per line, `#` comments allowed). Use repeatable `--method <name>` to decompile only specific methods, `--no-fields` to omit field declarations, or `--skeleton` to emit class headers, fields, and method signatures without lowering method bodies (mutually exclusive with `--method`). Passing `--json` always emits a JSON array where each element includes `class`, `status`, `dex`, `source`, and `member_references` (`start`, `end`, `kind`, `class`, `name`, `descriptor`, `declaration`, `synthetic`).
 
 `findrefs` takes `string`, `type`, `int`, `extends`, `impl`, `method`, or `field`. `extends` and `impl` print matching class descriptors; the rest print referencing methods. `string` and `type` accept one or more values in a single code-item scan (`type` accepts both dotted names and Dalvik descriptors). `int` accepts one or more 32-bit hex (`0x...`) or decimal (including negative, e.g. `-1`) integer constants such as resource IDs. `--max-match <N>` and `--no-match` apply globally across `string`, `type`, `int`, `method`, and `field`. Passing `--json` emits a structured JSON array. For `method` and `field`, `--class` is an exact dotted name or Dalvik descriptor, and `--fuzzy-class` makes it a case sensitive substring. `-o` also writes the output to a file. `findrefs-batch` runs the same query across multiple `--apk <path>` entries and/or `--apks-file <file>`, prefixing plain output lines with `[<apk>]` and adding an `apk` field in `--json` mode.
 
 `listclass` supports `--prefix`, case-insensitive substring `-f`/`--filter`, and `--no-lambda` (to exclude `$$ExternalSyntheticLambda*` classes). `diffclass` compares two APKs with the same filter flags and emits `+ L...;` / `- L...;` lines (or `{ old_apk, new_apk, added, removed }` with `--json`).
 
-`getxml` decodes any binary XML resource entry (e.g. `res/layout/main.xml`) using the same AXML decoder as `getmanifest` and resolves `@7f...` / `?7f...` / `@0x7f...` / `?0x7f...` / `0x7f...` IDs via `resources.arsc` by default; pass `--raw` to keep raw numeric IDs.
+`getxml` decodes any binary XML resource entry (e.g. `res/layout/main.xml` or `AndroidManifest.xml`) using a typed AXML decoder that formats values strictly according to `Res_value.dataType`: signed enums (such as `match_parent`, `wrap_content`, and `visibility`), `TYPE_DIMENSION`/`TYPE_FRACTION` values with units (e.g. `144dip`), flag bitmasks (such as `scrollbars="none"`, `gravity`, `layout_gravity`, and `textStyle`), and Android manifest enums/flags. Resource and theme-attribute references are resolved via `resources.arsc` and Android system resource names by default; pass `--raw` to keep raw numeric IDs.
 
 `listmethod` prints one Dalvik method descriptor per line, for example `Lcom/example/Main;->onCreate(Landroid/os/Bundle;)V`. It lists only methods defined in class data, in DEX/class/declaration order with duplicates preserved. `--class` takes an exact dotted name or descriptor; `-f` is a case insensitive name substring; `--json` emits a JSON array. `-o` writes to a file instead of stdout.
 
@@ -155,7 +155,7 @@ rust_ASC export --classes-file classes.txt app.apk output
 
 `rust_ASC mcp` runs a stdio MCP server that exposes 10 tools: `getclass`, `listclass`, `listmethod`, `liststring`, `getmanifest`, `getxml`, `diffclass`, `findrefs`, `findrefs_batch`, and `export`. Calls execute in-process and reuse an LRU cache of memory-mapped APK archives and parsed central directories keyed by `(path, len, mtime)`.
 
-- `getclass` accepts `apk_path`, optional `class_name`, `classes`, `classes_file`, `methods`, `skeleton`, `json`, `thread`, and `output`.
+- `getclass` accepts `apk_path`, optional `class_name`, `classes`, `classes_file`, `methods`, `skeleton`, `no_fields`, `json`, `thread`, and `output`.
 - `listclass` accepts `apk_path`, optional `prefix`, `filter`, `no_lambda`, `json`, `thread`, and `output`.
 - `listmethod` accepts `apk_path`, optional `class_name`, `filter`, `json`, `thread`, and `output`.
 - `liststring` accepts `apk_path`, optional `filter`, `unique`, `json`, `thread`, and `output`.

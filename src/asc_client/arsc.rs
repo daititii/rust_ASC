@@ -46,7 +46,7 @@ fn decode_utf16_len(buf: &[u8], pos: &mut usize) -> Option<usize> {
     }
 }
 
-fn parse_string_pool(chunk: &[u8]) -> Option<Vec<String>> {
+pub(crate) fn parse_string_pool(chunk: &[u8]) -> Option<Vec<String>> {
     if chunk.len() < 28 || u16_at(chunk, 0)? != RES_STRING_POOL_TYPE {
         return None;
     }

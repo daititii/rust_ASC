@@ -270,6 +270,7 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
     }
 
     let skeleton = args.get_flag("skeleton");
+    let no_fields = args.get_flag("no_fields");
     let methods: Vec<String> = args
         .get_many::<String>("method")
         .map(|it| it.cloned().collect())
@@ -277,7 +278,11 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
     if skeleton && !methods.is_empty() {
         return Err("--skeleton and --method cannot be combined".to_owned());
     }
-    let options = DecompileOptions { skeleton, methods };
+    let options = DecompileOptions {
+        skeleton,
+        methods,
+        no_fields,
+    };
 
     let apk_handler = ApkHandler::new(apk_path, debug, thread);
     if targets.len() == 1 && !json_output {
@@ -1258,6 +1263,12 @@ pub fn _build_main_parser() -> Command {
                         .long("skeleton")
                         .action(ArgAction::SetTrue)
                         .help("Emit only class header, fields, and method signatures."),
+                )
+                .arg(
+                    Arg::new("no_fields")
+                        .long("no-fields")
+                        .action(ArgAction::SetTrue)
+                        .help("Omit field declarations from output."),
                 )
                 .arg(Arg::new("apk_path").required(true).help("Path to the input APK file."))
                 .arg(

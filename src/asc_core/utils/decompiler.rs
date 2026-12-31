@@ -6,11 +6,12 @@ pub use radguard::writer::{MemberKind, MemberReference};
 pub struct DecompileOptions {
     pub skeleton: bool,
     pub methods: Vec<String>,
+    pub no_fields: bool,
 }
 
 impl DecompileOptions {
     pub fn is_full(&self) -> bool {
-        !self.skeleton && self.methods.is_empty()
+        !self.skeleton && self.methods.is_empty() && !self.no_fields
     }
 }
 
@@ -19,11 +20,14 @@ pub fn decompile_with_options<'a>(
     dalvik_class_fmt: &str,
     options: &DecompileOptions,
 ) -> radguard::Result<Option<radguard::writer::SourceOutput>> {
+    let include_fields = !options.no_fields;
     if options.skeleton {
-        decompiler.decompile_class_skeleton(dalvik_class_fmt)
+        decompiler.decompile_class_skeleton_with_options(dalvik_class_fmt, include_fields)
     } else if !options.methods.is_empty() {
         let names: Vec<&str> = options.methods.iter().map(String::as_str).collect();
-        decompiler.decompile_class_methods(dalvik_class_fmt, &names)
+        decompiler.decompile_class_methods_with_options(dalvik_class_fmt, &names, include_fields)
+    } else if options.no_fields {
+        decompiler.decompile_class_with_options(dalvik_class_fmt, false)
     } else {
         decompiler.decompile_class(dalvik_class_fmt)
     }

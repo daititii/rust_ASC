@@ -153,11 +153,23 @@ fn getclass_supports_skeleton_and_method_filter() {
         "getclass",
         "--method",
         "invokeSuspend",
+        "--no-fields",
         apk_path,
         "kotlinx.coroutines.flow.AbstractFlow$collect$1",
     ]));
     assert!(method_only.contains("invokeSuspend("), "{method_only}");
     assert!(!method_only.contains("public AbstractFlow$collect$1("), "{method_only}");
+    assert!(!method_only.contains("label;"), "{method_only}");
+    assert!(!method_only.contains("result;"), "{method_only}");
+
+    let no_fields_only = stdout(run_cli(&[
+        "getclass",
+        "--no-fields",
+        apk_path,
+        "kotlinx.coroutines.flow.AbstractFlow$collect$1",
+    ]));
+    assert!(no_fields_only.contains("invokeSuspend("), "{no_fields_only}");
+    assert!(!no_fields_only.contains("result;"), "{no_fields_only}");
 
     let conflict = run_cli(&[
         "getclass",

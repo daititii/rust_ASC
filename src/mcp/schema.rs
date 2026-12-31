@@ -21,6 +21,9 @@ struct GetClass {
     /// Emit only class header, fields, and method signatures.
     #[serde(default)]
     skeleton: bool,
+    /// Omit field declarations from output.
+    #[serde(default)]
+    no_fields: bool,
     /// Emit structured JSON with source and member reference metadata.
     #[serde(default)]
     json: bool,
@@ -366,6 +369,9 @@ fn getclass(input: GetClass) -> Result<Vec<OsString>, String> {
     }
     if input.skeleton {
         args.push("--skeleton".into());
+    }
+    if input.no_fields {
+        args.push("--no-fields".into());
     }
     if let Some(methods) = input.methods {
         for m in methods {

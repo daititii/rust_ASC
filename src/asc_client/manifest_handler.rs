@@ -10,6 +10,7 @@ use quick_xml::{Reader, Writer};
 
 use crate::asc_client::apk::loader::_extract_zip_entry;
 use crate::asc_client::arsc::ResourceTable;
+use crate::asc_client::axml::decode_axml;
 
 fn _quiet_loguru() {
     // No-op in Rust: there is no loguru/androguard to silence.
@@ -84,12 +85,12 @@ pub fn get_xml(
 ) -> Result<String, String> {
     let apk = mmap_apk(apk_path)?;
     let xml_data = _extract_zip_entry(&apk, entry_path)?;
-    let xml = decode_binary_xml(&xml_data, entry_path, pretty)?;
-    if resolve_resources
-        && let Ok(arsc_data) = _extract_zip_entry(&apk, "resources.arsc")
-    {
-        let table = ResourceTable::parse(&arsc_data);
-        return Ok(table.resolve_in_xml(&xml));
-    }
-    Ok(xml)
+    let table = if resolve_resources {
+        _extract_zip_entry(&apk, "resources.arsc")
+            .ok()
+            .map(|arsc_data| ResourceTable::parse(&arsc_data))
+    } else {
+        None
+    };
+    decode_axml(&xml_data, entry_path, pretty, table.as_ref())
 }
