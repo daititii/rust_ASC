@@ -278,10 +278,25 @@ pub(crate) fn class_names_prefix_len(buf: &[u8]) -> Result<usize, String> {
     Ok(max_end)
 }
 
+pub(crate) fn is_synthetic_lambda(name: &str) -> bool {
+    name.contains("$$ExternalSyntheticLambda")
+}
+
 pub(crate) fn write_dex_class_names(
     buf: &[u8],
     prefix: Option<&str>,
     prefix_bytes: Option<&[u8]>,
+    out: &mut Vec<u8>,
+) -> Result<usize, String> {
+    write_dex_class_names_filtered(buf, prefix, prefix_bytes, None, false, out)
+}
+
+pub(crate) fn write_dex_class_names_filtered(
+    buf: &[u8],
+    prefix: Option<&str>,
+    prefix_bytes: Option<&[u8]>,
+    filter_lower: Option<&str>,
+    no_lambda: bool,
     out: &mut Vec<u8>,
 ) -> Result<usize, String> {
     if buf.len() < 0x70 || buf[..3] != *b"dex" {
@@ -333,6 +348,14 @@ pub(crate) fn write_dex_class_names(
                 continue;
             }
         }
+        if no_lambda && memchr::memmem::find(raw_name, b"$$ExternalSyntheticLambda").is_some() {
+            continue;
+        }
+        if let Some(filter) = filter_lower
+            && !matches_name(raw_name, filter)
+        {
+            continue;
+        }
         let name = std::str::from_utf8(raw_name);
         match name {
             Ok(name) => {
@@ -362,6 +385,16 @@ pub(crate) fn list_dex_classes(
     buf: &[u8],
     prefix: Option<&str>,
     prefix_bytes: Option<&[u8]>,
+) -> Result<Vec<String>, String> {
+    list_dex_classes_filtered(buf, prefix, prefix_bytes, None, false)
+}
+
+pub(crate) fn list_dex_classes_filtered(
+    buf: &[u8],
+    prefix: Option<&str>,
+    prefix_bytes: Option<&[u8]>,
+    filter_lower: Option<&str>,
+    no_lambda: bool,
 ) -> Result<Vec<String>, String> {
     if buf.len() < 0x70 || buf[..3] != *b"dex" {
         return Err("invalid DEX header".to_owned());
@@ -406,13 +439,26 @@ pub(crate) fn list_dex_classes(
             .map_err(|_| "bad string_data_off".to_owned())?;
 
         // ASCII prefixes can be rejected before decoding every class name.
+        if no_lambda && memchr::memmem::find(raw_name, b"$$ExternalSyntheticLambda").is_some() {
+            continue;
+        }
+        if let Some(filter) = filter_lower
+            && !matches_name(raw_name, filter)
+        {
+            continue;
+        }
         if let Some(prefix_bytes) = prefix_bytes {
             if raw_name.starts_with(prefix_bytes) {
-                names.push(_decode_name(raw_name));
+                let decoded = _decode_name(raw_name);
+                if !(no_lambda && is_synthetic_lambda(&decoded)) {
+                    names.push(decoded);
+                }
             }
         } else {
             let name = _decode_name(raw_name);
-            if prefix.is_none_or(|prefix| name.starts_with(prefix)) {
+            if prefix.is_none_or(|prefix| name.starts_with(prefix))
+                && !(no_lambda && is_synthetic_lambda(&name))
+            {
                 names.push(name);
             }
         }

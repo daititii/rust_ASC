@@ -10,12 +10,15 @@ use crate::asc_core::findrefs::scan::code_item_scan::CodeItemScanner;
 use crate::asc_core::utils::tinydex::DEX;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct FindRefInput {
     pub string: Option<String>,
+    pub strings: Vec<String>,
     pub type_: Option<String>,
+    pub types: Vec<String>,
     pub method: Option<MethodFind>,
     pub field: Option<FieldFind>,
+    pub ints: Vec<u32>,
     pub extends: Option<String>,
     pub impl_: Option<String>,
 }
@@ -29,9 +32,12 @@ impl FindRefInput {
     ) -> Self {
         FindRefInput {
             string,
+            strings: Vec::new(),
             type_,
+            types: Vec::new(),
             method,
             field,
+            ints: Vec::new(),
             extends: None,
             impl_: None,
         }
@@ -39,9 +45,12 @@ impl FindRefInput {
 
     pub fn is_empty(&self) -> bool {
         self.string.is_none()
+            && self.strings.is_empty()
             && self.type_.is_none()
+            && self.types.is_empty()
             && self.method.is_none()
             && self.field.is_none()
+            && self.ints.is_empty()
             && self.extends.is_none()
             && self.impl_.is_none()
     }
@@ -52,6 +61,7 @@ pub struct FindRefOutput {
     pub type_: Vec<Option<Vec<u32>>>,
     pub method: Vec<Option<Vec<u32>>>,
     pub field: Vec<Option<Vec<u32>>>,
+    pub ints: Vec<Option<Vec<u32>>>,
     pub mark_idx: Vec<u32>,
 }
 
@@ -196,15 +206,13 @@ impl<'a> FindRefManager<'a> {
 
         let profile = std::env::var_os("RASC_PROFILE").is_some();
         let ph0 = profile.then(std::time::Instant::now);
+        let has_string = find.string.is_some() || !find.strings.is_empty();
+        let has_type = find.type_.is_some() || !find.types.is_empty();
         // Phase 0: build all required locators first (drop mutable refs before Phase 1)
-        if find.string.is_some()
-            || find.type_.is_some()
-            || find.method.is_some()
-            || find.field.is_some()
-        {
+        if has_string || has_type || find.method.is_some() || find.field.is_some() {
             let _ = self._get_str_locator(true);
         }
-        if find.type_.is_some() || find.method.is_some() || find.field.is_some() {
+        if has_type || find.method.is_some() || find.field.is_some() {
             // Only type queries or fuzzy declaring-class filters use the type
             // adjacency map. Exact/unscoped member queries read the id tables.
             let fuzzy_method_class = find.method.as_ref().is_some_and(|query| {
@@ -219,8 +227,8 @@ impl<'a> FindRefManager<'a> {
                     .as_ref()
                     .is_some_and(|(name, precise)| !precise && !name.is_empty())
             });
-            let _ = self
-                ._get_type_locator(find.type_.is_some() || fuzzy_method_class || fuzzy_field_class);
+            let _ =
+                self._get_type_locator(has_type || fuzzy_method_class || fuzzy_field_class);
         }
         if find.method.is_some() {
             let _ = self._get_method_locator(false);
@@ -237,9 +245,17 @@ impl<'a> FindRefManager<'a> {
         let type_result: Option<HashSet<u32>>;
         let method_result: Option<HashSet<u32>>;
         let field_result: Option<HashSet<u32>>;
+        let int_result: Option<HashSet<u32>>;
 
-        if let Some(ref s) = find.string {
-            let r = self.str_locator.as_ref().unwrap().locate(s);
+        if has_string {
+            let str_loc = self.str_locator.as_ref().unwrap();
+            let mut r = HashSet::new();
+            if let Some(ref s) = find.string {
+                r.extend(str_loc.locate(s));
+            }
+            for s in &find.strings {
+                r.extend(str_loc.locate(s));
+            }
             if !r.is_empty() {
                 has_idx = true;
             }
@@ -248,10 +264,16 @@ impl<'a> FindRefManager<'a> {
             string_result = None;
         }
 
-        if let Some(ref t) = find.type_ {
+        if has_type {
             let str_loc = self.str_locator.as_ref().unwrap();
             let type_loc = self.type_locator.as_ref().unwrap();
-            let r = type_loc.locate(t, str_loc);
+            let mut r = HashSet::new();
+            if let Some(ref t) = find.type_ {
+                r.extend(type_loc.locate(t, str_loc));
+            }
+            for t in &find.types {
+                r.extend(type_loc.locate(t, str_loc));
+            }
             if !r.is_empty() {
                 has_idx = true;
             }
@@ -286,6 +308,14 @@ impl<'a> FindRefManager<'a> {
             field_result = None;
         }
 
+        if !find.ints.is_empty() {
+            let r: HashSet<u32> = find.ints.iter().copied().collect();
+            has_idx = true;
+            int_result = Some(r);
+        } else {
+            int_result = None;
+        }
+
         let ph2 = profile.then(std::time::Instant::now);
         if profile {
             eprintln!(
@@ -303,6 +333,7 @@ impl<'a> FindRefManager<'a> {
                 type_: type_result.map(|_| Vec::new()).unwrap_or_default(),
                 method: method_result.map(|_| Vec::new()).unwrap_or_default(),
                 field: field_result.map(|_| Vec::new()).unwrap_or_default(),
+                ints: int_result.map(|_| Vec::new()).unwrap_or_default(),
                 mark_idx: Vec::new(),
             }));
         }
@@ -330,6 +361,10 @@ impl<'a> FindRefManager<'a> {
             let v: Vec<Option<Vec<u32>>> = r.into_iter().map(|x| Some(vec![x])).collect();
             scan_map.insert("field".to_string(), v);
         }
+        if let Some(r) = int_result {
+            let v: Vec<Option<Vec<u32>>> = r.into_iter().map(|x| Some(vec![x])).collect();
+            scan_map.insert("int".to_string(), v);
+        }
 
         scanner.scan(&mut scan_map, mark, insn_locator);
         let tp2 = profile.then(std::time::Instant::now);
@@ -350,6 +385,7 @@ impl<'a> FindRefManager<'a> {
             type_: get_or_default("type"),
             method: get_or_default("method"),
             field: get_or_default("field"),
+            ints: get_or_default("int"),
             mark_idx,
         }))
     }

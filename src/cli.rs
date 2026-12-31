@@ -10,11 +10,11 @@ use serde::Serialize;
 
 use crate::asc_client::apk_handler::ApkHandler;
 use crate::asc_client::asc_handler::{AscHandler, FindRefsDisplayOptions};
-use crate::asc_client::manifest_handler::get_manifest_xml;
+use crate::asc_client::manifest_handler::{get_manifest_xml, get_xml};
 use crate::asc_core::findrefs::findrefs_manager::FindRefInput;
 use crate::asc_core::findrefs::locator::field_locator::FieldFind;
 use crate::asc_core::findrefs::locator::method_locator::MethodFind;
-use crate::asc_core::utils::decompiler::{MemberKind, MemberReference};
+use crate::asc_core::utils::decompiler::{DecompileOptions, MemberKind, MemberReference};
 
 #[derive(Serialize)]
 struct MemberRefDto<'a> {
@@ -120,24 +120,37 @@ fn _build_member_find(
     }
 
     let class = _normalize_class_query(clz, clz_fuzzy)?.map(|value| (value, !clz_fuzzy));
+    let mut input = FindRefInput::default();
     match key {
-        "method" => Ok(FindRefInput {
-            string: None,
-            type_: None,
-            method: Some(MethodFind::new(class, name.map(str::to_owned))),
-            field: None,
-            extends: None,
-            impl_: None,
-        }),
-        "field" => Ok(FindRefInput {
-            string: None,
-            type_: None,
-            method: None,
-            field: Some(FieldFind::new(class, name.map(str::to_owned))),
-            extends: None,
-            impl_: None,
-        }),
+        "method" => {
+            input.method = Some(MethodFind::new(class, name.map(str::to_owned)));
+            Ok(input)
+        }
+        "field" => {
+            input.field = Some(FieldFind::new(class, name.map(str::to_owned)));
+            Ok(input)
+        }
         _ => Err(format!("Unknown member type: {key}")),
+    }
+}
+
+fn _parse_int_constant(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Integer constant cannot be empty".to_owned());
+    }
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+            .map_err(|_| format!("Invalid hexadecimal integer constant: {raw}"))
+    } else if trimmed.starts_with('-') {
+        trimmed
+            .parse::<i32>()
+            .map(|v| v as u32)
+            .map_err(|_| format!("Invalid signed 32-bit integer constant: {raw}"))
+    } else {
+        trimmed
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid integer constant: {raw}"))
     }
 }
 
@@ -145,46 +158,66 @@ fn _get_find_query(args: &ArgMatches) -> Result<(String, FindRefInput, FindRefsD
     let (find_type, find_args) = args
         .subcommand()
         .ok_or_else(|| "Unknown find type".to_owned())?;
-    let mut display = FindRefsDisplayOptions::default();
+    let display = FindRefsDisplayOptions {
+        max_match: args
+            .get_one::<usize>("max_match")
+            .or_else(|| find_args.get_one::<usize>("max_match"))
+            .copied(),
+        no_match: args.get_flag("no_match") || find_args.get_flag("no_match"),
+    };
     let find = match find_type {
         "string" => {
-            display.max_match = find_args.get_one::<usize>("max_match").copied();
-            display.no_match = find_args.get_flag("no_match");
-            FindRefInput {
-                string: find_args.get_one::<String>("value").cloned(),
-                type_: None,
-                method: None,
-                field: None,
-                extends: None,
-                impl_: None,
+            let values: Vec<String> = find_args
+                .get_many::<String>("value")
+                .map(|it| it.cloned().collect())
+                .unwrap_or_default();
+            let mut input = FindRefInput::default();
+            if let Some((first, rest)) = values.split_first() {
+                input.string = Some(first.clone());
+                input.strings = rest.to_vec();
             }
+            input
         }
         "type" => {
-            let value = find_args.get_one::<String>("value").map(|v| {
+            let normalize = |v: &str| {
                 if v.contains('.') && !v.contains('/') {
                     v.replace('.', "/")
                 } else {
-                    v.clone()
+                    v.to_owned()
                 }
-            });
+            };
+            let values: Vec<String> = find_args
+                .get_many::<String>("value")
+                .map(|it| it.map(|v| normalize(v)).collect())
+                .unwrap_or_default();
+            let mut input = FindRefInput::default();
+            if let Some((first, rest)) = values.split_first() {
+                input.type_ = Some(first.clone());
+                input.types = rest.to_vec();
+            }
+            input
+        }
+        "int" => {
+            let mut ints = Vec::new();
+            if let Some(values) = find_args.get_many::<String>("value") {
+                for raw in values {
+                    ints.push(_parse_int_constant(raw)?);
+                }
+            }
+            if ints.is_empty() {
+                return Err("int query requires at least one integer value".to_owned());
+            }
             FindRefInput {
-                string: None,
-                type_: value,
-                method: None,
-                field: None,
-                extends: None,
-                impl_: None,
+                ints,
+                ..FindRefInput::default()
             }
         }
         "extends" | "impl" => {
             let target = _format_class_name(find_args.get_one::<String>("value").unwrap())?;
             FindRefInput {
-                string: None,
-                type_: None,
-                method: None,
-                field: None,
                 extends: (find_type == "extends").then(|| target.clone()),
                 impl_: (find_type == "impl").then_some(target),
+                ..FindRefInput::default()
             }
         }
         "method" | "field" => _build_member_find(
@@ -236,6 +269,16 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
         return Err("At least one class name or --classes-file is required".to_owned());
     }
 
+    let skeleton = args.get_flag("skeleton");
+    let methods: Vec<String> = args
+        .get_many::<String>("method")
+        .map(|it| it.cloned().collect())
+        .unwrap_or_default();
+    if skeleton && !methods.is_empty() {
+        return Err("--skeleton and --method cannot be combined".to_owned());
+    }
+    let options = DecompileOptions { skeleton, methods };
+
     let apk_handler = ApkHandler::new(apk_path, debug, thread);
     if targets.len() == 1 && !json_output {
         let dalvik_class = &targets[0];
@@ -243,7 +286,9 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
             .try_get_class_dex(dalvik_class)?
             .ok_or_else(|| format!("Class {dalvik_class} not found in APK."))?;
         let t_hit_end = Instant::now();
-        let source_code = AscHandler::new(debug).getclass(&dex_buf, dalvik_class);
+        let source_code = AscHandler::new(debug)
+            .getclass_with_options(&dex_buf, dalvik_class, &options)
+            .0;
         let t_end = Instant::now();
 
         if debug {
@@ -266,7 +311,7 @@ fn _handle_getclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String
         return Ok(());
     }
 
-    let results = apk_handler.try_get_classes_batch(&targets, json_output)?;
+    let results = apk_handler.try_get_classes_batch_with_options(&targets, json_output, &options)?;
     let t_end = Instant::now();
 
     if debug {
@@ -406,6 +451,8 @@ fn _handle_listclass(args: &ArgMatches, mut out: impl Write) -> Result<(), Strin
     let apk_path = args.get_one::<String>("apk_path").unwrap();
     let debug = args.get_flag("debug");
     let json_output = args.get_flag("json");
+    let no_lambda = args.get_flag("no_lambda");
+    let filter = args.get_one::<String>("filter").map(String::as_str);
     let thread = _get_worker_count(args)?;
     let prefix = args.get_one::<String>("prefix").map(String::as_str);
     let handler = ApkHandler::new(apk_path, debug, thread);
@@ -414,22 +461,22 @@ fn _handle_listclass(args: &ArgMatches, mut out: impl Write) -> Result<(), Strin
             let file = File::create(output)
                 .map_err(|error| format!("cannot write {output}: {error}"))?;
             _write_json_lines_from_chunks(BufWriter::new(file), |cb| {
-                handler.for_each_class_chunk(prefix, cb)
+                handler.for_each_class_chunk_filtered(prefix, filter, no_lambda, cb)
             })?;
         } else {
             _write_json_lines_from_chunks(BufWriter::new(&mut out), |cb| {
-                handler.for_each_class_chunk(prefix, cb)
+                handler.for_each_class_chunk_filtered(prefix, filter, no_lambda, cb)
             })?;
         }
     } else if let Some(output) = args.get_one::<String>("output") {
         let mut file = File::create(output)
             .map_err(|error| format!("cannot write {output}: {error}"))?;
-        handler.for_each_class_chunk(prefix, |chunk| {
+        handler.for_each_class_chunk_filtered(prefix, filter, no_lambda, |chunk| {
             file.write_all(chunk)
                 .map_err(|error| format!("cannot write {output}: {error}"))
         })?;
     } else {
-        handler.for_each_class_chunk(prefix, |chunk| {
+        handler.for_each_class_chunk_filtered(prefix, filter, no_lambda, |chunk| {
             out.write_all(chunk)
                 .map_err(|error| format!("cannot write output: {error}"))
         })?;
@@ -714,6 +761,190 @@ fn _handle_getmanifest(args: &ArgMatches, mut out: impl Write) -> Result<(), Str
     Ok(())
 }
 
+fn _handle_getxml(args: &ArgMatches, mut out: impl Write) -> Result<(), String> {
+    let t_start = Instant::now();
+    let apk_path = args.get_one::<String>("apk_path").unwrap();
+    let xml_path = args.get_one::<String>("xml_path").unwrap();
+    let resolve_resources = !args.get_flag("raw");
+    let xml = get_xml(apk_path, xml_path, true, resolve_resources)?;
+    if let Some(output) = args.get_one::<String>("output") {
+        write_text(output, &xml)?;
+    }
+    writeln!(out, "{xml}").map_err(|e| format!("cannot write output: {e}"))?;
+
+    if args.get_flag("debug") {
+        eprintln!(
+            "[DEBUG] Total Execution Time: {:.2} us",
+            t_start.elapsed().as_secs_f64() * 1_000_000.0
+        );
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct DiffClassJson<'a> {
+    old_apk: &'a str,
+    new_apk: &'a str,
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+fn _handle_diffclass(args: &ArgMatches, mut out: impl Write) -> Result<(), String> {
+    let t_start = Instant::now();
+    let old_apk = args.get_one::<String>("old_apk").unwrap();
+    let new_apk = args.get_one::<String>("new_apk").unwrap();
+    let prefix = args.get_one::<String>("prefix").map(String::as_str);
+    let filter = args.get_one::<String>("filter").map(String::as_str);
+    let no_lambda = args.get_flag("no_lambda");
+    let json_output = args.get_flag("json");
+    let debug = args.get_flag("debug");
+    let thread = _get_worker_count(args)?;
+
+    let old_set: HashSet<String> = ApkHandler::new(old_apk, debug, thread)
+        .list_classes_filtered(prefix, filter, no_lambda)?
+        .into_iter()
+        .collect();
+    let new_set: HashSet<String> = ApkHandler::new(new_apk, debug, thread)
+        .list_classes_filtered(prefix, filter, no_lambda)?
+        .into_iter()
+        .collect();
+
+    let mut added: Vec<String> = new_set.difference(&old_set).cloned().collect();
+    let mut removed: Vec<String> = old_set.difference(&new_set).cloned().collect();
+    added.sort();
+    removed.sort();
+
+    let rendered = if json_output {
+        serde_json::to_string_pretty(&DiffClassJson {
+            old_apk,
+            new_apk,
+            added,
+            removed,
+        })
+        .map_err(|error| format!("cannot serialize JSON: {error}"))?
+    } else {
+        let mut lines = Vec::with_capacity(added.len() + removed.len());
+        for cls in added {
+            lines.push(format!("+ {cls}"));
+        }
+        for cls in removed {
+            lines.push(format!("- {cls}"));
+        }
+        lines.join("\n")
+    };
+
+    if let Some(output) = args.get_one::<String>("output") {
+        write_text(output, &rendered)?;
+    }
+    if !rendered.is_empty() {
+        writeln!(out, "{rendered}").map_err(|e| format!("cannot write output: {e}"))?;
+    }
+    if debug {
+        eprintln!(
+            "[DEBUG] Total Execution Time: {:.2} us",
+            t_start.elapsed().as_secs_f64() * 1_000_000.0
+        );
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct BatchFindRefJsonRecord {
+    apk: String,
+    #[serde(flatten)]
+    record: crate::asc_client::asc_handler::FindRefJsonRecord,
+}
+
+fn _handle_findrefs_batch(args: &ArgMatches, mut out: impl Write) -> Result<(), String> {
+    let t_start = Instant::now();
+    let debug = args.get_flag("debug");
+    let json_output = args.get_flag("json");
+    let thread = _get_worker_count(args)?;
+    let (find_type, find, display) = _get_find_query(args)?;
+
+    let mut apk_paths = Vec::new();
+    if let Some(values) = args.get_many::<String>("apk") {
+        for p in values {
+            apk_paths.push(p.clone());
+        }
+    }
+    if let Some(list_path) = args.get_one::<String>("apks_file") {
+        let raw = fs::read_to_string(list_path)
+            .map_err(|error| format!("cannot read apks file {list_path}: {error}"))?;
+        for line in raw.lines() {
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                apk_paths.push(trimmed.to_owned());
+            }
+        }
+    }
+    if apk_paths.is_empty() {
+        return Err("At least one --apk or --apks-file is required".to_owned());
+    }
+
+    let output_path = args
+        .subcommand()
+        .and_then(|(_, values)| values.get_one::<String>("output").cloned());
+
+    if json_output {
+        let mut all_records = Vec::new();
+        for apk_path in &apk_paths {
+            let handler = ApkHandler::new(apk_path, debug, thread);
+            let dex_records = handler.try_for_each_findrefs_records(&find_type, &find, display)?;
+            for (_, recs) in dex_records {
+                for record in recs {
+                    all_records.push(BatchFindRefJsonRecord {
+                        apk: apk_path.clone(),
+                        record,
+                    });
+                }
+            }
+        }
+        let serialized = serde_json::to_string_pretty(&all_records)
+            .map_err(|error| format!("cannot serialize JSON: {error}"))?;
+        if let Some(ref path) = output_path {
+            write_text(path, &serialized)?;
+        }
+        writeln!(out, "{serialized}").map_err(|e| format!("cannot write output: {e}"))?;
+    } else {
+        let mut output_fp = output_path
+            .as_deref()
+            .map(|path| File::create(path).map_err(|error| format!("cannot create {path}: {error}")))
+            .transpose()?;
+        for apk_path in &apk_paths {
+            let handler = ApkHandler::new(apk_path, debug, thread);
+            let dex_lines = handler.try_for_each_findrefs(&find_type, &find, display)?;
+            for (_dex_name, lines) in dex_lines {
+                if lines.is_empty() {
+                    continue;
+                }
+                let mut text = String::new();
+                for line in lines {
+                    text.push('[');
+                    text.push_str(apk_path);
+                    text.push_str("] ");
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                out.write_all(text.as_bytes())
+                    .map_err(|error| format!("cannot write output: {error}"))?;
+                if let Some(file) = output_fp.as_mut() {
+                    file.write_all(text.as_bytes())
+                        .map_err(|error| format!("cannot write output: {error}"))?;
+                }
+            }
+        }
+    }
+
+    if debug {
+        eprintln!(
+            "[DEBUG] Total Execution Time: {:.2} us",
+            t_start.elapsed().as_secs_f64() * 1_000_000.0
+        );
+    }
+    Ok(())
+}
+
 fn _handle_findrefs(args: &ArgMatches, mut out: impl Write) -> Result<(), String> {
     let t_start = Instant::now();
     let apk_path = args.get_one::<String>("apk_path").unwrap();
@@ -824,107 +1055,157 @@ fn member_parser(name: &'static str, noun: &'static str, examples: &'static str)
         )
 }
 
+fn attach_findrefs_subcommands(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Emit structured JSON reference records."),
+        )
+        .arg(
+            Arg::new("max_match")
+                .long("max-match")
+                .global(true)
+                .value_parser(value_parser!(usize))
+                .help("Truncate displayed matched values to N characters."),
+        )
+        .arg(
+            Arg::new("no_match")
+                .long("no-match")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Omit matched=(...) values from output."),
+        )
+        .subcommand_required(true)
+        .subcommand(
+            Command::new("string")
+                .about("Find references to one or more fuzzy strings.")
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write reference search output to this file."),
+                )
+                .arg(
+                    Arg::new("value")
+                        .required(true)
+                        .num_args(1..)
+                        .help("Fuzzy string pattern(s)."),
+                ),
+        )
+        .subcommand(
+            Command::new("type")
+                .about("Find references to one or more fuzzy type descriptors/names.")
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write reference search output to this file."),
+                )
+                .arg(
+                    Arg::new("value")
+                        .required(true)
+                        .num_args(1..)
+                        .help("Fuzzy type pattern(s)."),
+                ),
+        )
+        .subcommand(
+            Command::new("int")
+                .about("Find references to one or more 32-bit integer constants (e.g. resource IDs).")
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write reference search output to this file."),
+                )
+                .arg(
+                    Arg::new("value")
+                        .required(true)
+                        .num_args(1..)
+                        .allow_negative_numbers(true)
+                        .help("Integer constant(s) in hex (0x...) or decimal."),
+                ),
+        )
+        .subcommand(
+            Command::new("extends")
+                .about("Find classes that extend the target class.")
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write subclass output to this file."),
+                )
+                .arg(
+                    Arg::new("value")
+                        .required(true)
+                        .help("Target class in dotted or Dalvik form."),
+                ),
+        )
+        .subcommand(
+            Command::new("impl")
+                .about("Find classes that implement the target interface.")
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write implementor output to this file."),
+                )
+                .arg(
+                    Arg::new("value")
+                        .required(true)
+                        .help("Target interface in dotted or Dalvik form."),
+                ),
+        )
+        .subcommand(member_parser(
+            "method",
+            "method",
+            "examples:\n  rust_ASC findrefs app.apk method onCreate\n  \
+             rust_ASC findrefs app.apk method notify --class com.poc.Main\n  \
+             rust_ASC findrefs app.apk method notify --class poc --fuzzy-class -o method_refs.txt",
+        ))
+        .subcommand(member_parser(
+            "field",
+            "field",
+            "examples:\n  rust_ASC findrefs app.apk field changeQuickRedirect\n  \
+             rust_ASC findrefs app.apk field token --class com.poc.Main\n  \
+             rust_ASC findrefs app.apk field token --class poc --fuzzy-class -o field_refs.txt",
+        ))
+}
+
 pub fn _build_main_parser() -> Command {
-    let findrefs = common_args(
+    let findrefs = attach_findrefs_subcommands(common_args(
         Command::new("findrefs")
-            .about("Find code references for string/type/method/field across all DEX entries in APK.")
+            .about("Find code references for string/type/int/method/field across all DEX entries in APK.")
             .after_help(
                 "examples:\n  rust_ASC findrefs app.apk string token -o string_refs.txt\n  \
+                 rust_ASC findrefs app.apk string foo bar\n  \
                  rust_ASC findrefs app.apk type com.poc.Main\n  \
+                 rust_ASC findrefs app.apk int 0x7f0ae576\n  \
                  rust_ASC findrefs app.apk extends android.app.Activity -o subclasses.txt\n  \
                  rust_ASC findrefs app.apk impl android.os.IInterface -o impls.txt\n  \
                  rust_ASC findrefs app.apk method onCreate --class com.poc.Main\n  \
                  rust_ASC findrefs app.apk method notify --class poc --fuzzy-class -o method_refs.txt\n  \
                  rust_ASC findrefs app.apk field changeQuickRedirect -o field_refs.txt",
             )
-            .arg(Arg::new("apk_path").required(true).help("Path to the input APK file."))
+            .arg(Arg::new("apk_path").required(true).help("Path to the input APK file.")),
+    ));
+    let findrefs_batch = attach_findrefs_subcommands(common_args(
+        Command::new("findrefs-batch")
+            .about("Run a findrefs query across multiple APK files.")
             .arg(
-                Arg::new("json")
-                    .long("json")
-                    .global(true)
-                    .action(ArgAction::SetTrue)
-                    .help("Emit structured JSON reference records."),
+                Arg::new("apk")
+                    .long("apk")
+                    .action(ArgAction::Append)
+                    .help("APK file to search (repeatable)."),
             )
-            .subcommand_required(true)
-            .subcommand(
-                Command::new("string")
-                    .about("Find references to a fuzzy string.")
-                    .arg(
-                        Arg::new("max_match")
-                            .long("max-match")
-                            .value_parser(value_parser!(usize))
-                            .help("Truncate displayed string constants to N characters."),
-                    )
-                    .arg(
-                        Arg::new("no_match")
-                            .long("no-match")
-                            .action(ArgAction::SetTrue)
-                            .help("Omit matched constant values from output."),
-                    )
-                    .arg(
-                        Arg::new("output")
-                            .short('o')
-                            .long("output")
-                            .help("Also write reference search output to this file."),
-                    )
-                    .arg(Arg::new("value").required(true).help("Fuzzy string pattern.")),
-            )
-            .subcommand(
-                Command::new("type")
-                    .about("Find references to a fuzzy type descriptor/name.")
-                    .arg(
-                        Arg::new("output")
-                            .short('o')
-                            .long("output")
-                            .help("Also write reference search output to this file."),
-                    )
-                    .arg(Arg::new("value").required(true).help("Fuzzy type pattern.")),
-            )
-            .subcommand(
-                Command::new("extends")
-                    .about("Find classes that extend the target class.")
-                    .arg(
-                        Arg::new("output")
-                            .short('o')
-                            .long("output")
-                            .help("Also write subclass output to this file."),
-                    )
-                    .arg(
-                        Arg::new("value")
-                            .required(true)
-                            .help("Target class in dotted or Dalvik form."),
-                    ),
-            )
-            .subcommand(
-                Command::new("impl")
-                    .about("Find classes that implement the target interface.")
-                    .arg(
-                        Arg::new("output")
-                            .short('o')
-                            .long("output")
-                            .help("Also write implementor output to this file."),
-                    )
-                    .arg(
-                        Arg::new("value")
-                            .required(true)
-                            .help("Target interface in dotted or Dalvik form."),
-                    ),
-            )
-            .subcommand(member_parser(
-                "method",
-                "method",
-                "examples:\n  rust_ASC findrefs app.apk method onCreate\n  \
-                 rust_ASC findrefs app.apk method notify --class com.poc.Main\n  \
-                 rust_ASC findrefs app.apk method notify --class poc --fuzzy-class -o method_refs.txt",
-            ))
-            .subcommand(member_parser(
-                "field",
-                "field",
-                "examples:\n  rust_ASC findrefs app.apk field changeQuickRedirect\n  \
-                 rust_ASC findrefs app.apk field token --class com.poc.Main\n  \
-                 rust_ASC findrefs app.apk field token --class poc --fuzzy-class -o field_refs.txt",
-            )),
-    );
+            .arg(
+                Arg::new("apks_file")
+                    .long("apks-file")
+                    .help("File containing APK paths, one per line."),
+            ),
+    ));
 
     let command = Command::new("rust_ASC")
         .version(env!("CARGO_PKG_VERSION"))
@@ -966,6 +1247,18 @@ pub fn _build_main_parser() -> Command {
                         .action(ArgAction::SetTrue)
                         .help("Emit JSON with source and member reference metadata."),
                 )
+                .arg(
+                    Arg::new("method")
+                        .long("method")
+                        .action(ArgAction::Append)
+                        .help("Only decompile the specified method name (repeatable)."),
+                )
+                .arg(
+                    Arg::new("skeleton")
+                        .long("skeleton")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit only class header, fields, and method signatures."),
+                )
                 .arg(Arg::new("apk_path").required(true).help("Path to the input APK file."))
                 .arg(
                     Arg::new("dalvik_class")
@@ -980,6 +1273,18 @@ pub fn _build_main_parser() -> Command {
                     Arg::new("prefix")
                         .long("prefix")
                         .help("Only list classes with this package/class prefix (e.g., com.poc or Lcom/poc)."),
+                )
+                .arg(
+                    Arg::new("filter")
+                        .short('f')
+                        .long("filter")
+                        .help("Case insensitive substring filter over class descriptors."),
+                )
+                .arg(
+                    Arg::new("no_lambda")
+                        .long("no-lambda")
+                        .action(ArgAction::SetTrue)
+                        .help("Exclude $$ExternalSyntheticLambda* classes."),
                 )
                 .arg(
                     Arg::new("output")
@@ -1090,7 +1395,67 @@ pub fn _build_main_parser() -> Command {
                 )
                 .arg(Arg::new("apk_path").required(true).help("Path to the input APK file.")),
         )
-        .subcommand(findrefs);
+        .subcommand(
+            Command::new("getxml")
+                .about("Decode any binary XML entry from APK and resolve resource IDs via resources.arsc.")
+                .arg(
+                    Arg::new("debug")
+                        .long("debug")
+                        .action(ArgAction::SetTrue)
+                        .help("Enable debug profiling output."),
+                )
+                .arg(
+                    Arg::new("raw")
+                        .long("raw")
+                        .action(ArgAction::SetTrue)
+                        .help("Skip resources.arsc ID resolution."),
+                )
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write decoded XML to this file."),
+                )
+                .arg(Arg::new("apk_path").required(true).help("Path to the input APK file."))
+                .arg(Arg::new("xml_path").required(true).help("ZIP path of the XML entry (e.g., res/layout/main.xml).")),
+        )
+        .subcommand(common_args(
+            Command::new("diffclass")
+                .about("Compare class lists between two APKs and report added/removed classes.")
+                .arg(
+                    Arg::new("prefix")
+                        .long("prefix")
+                        .help("Only compare classes with this package/class prefix."),
+                )
+                .arg(
+                    Arg::new("filter")
+                        .short('f')
+                        .long("filter")
+                        .help("Case insensitive substring filter over class descriptors."),
+                )
+                .arg(
+                    Arg::new("no_lambda")
+                        .long("no-lambda")
+                        .action(ArgAction::SetTrue)
+                        .help("Exclude $$ExternalSyntheticLambda* classes."),
+                )
+                .arg(
+                    Arg::new("json")
+                        .long("json")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit structured JSON diff."),
+                )
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .help("Also write diff output to this file."),
+                )
+                .arg(Arg::new("old_apk").required(true).help("Path to the older/baseline APK file."))
+                .arg(Arg::new("new_apk").required(true).help("Path to the newer APK file.")),
+        ))
+        .subcommand(findrefs)
+        .subcommand(findrefs_batch);
     #[cfg(feature = "mcp")]
     let command = command.subcommand(Command::new("mcp").about("Serve MCP tools over stdio."));
     command
@@ -1121,7 +1486,10 @@ where
         Some(("liststring", args)) => _handle_liststring(args, out),
         Some(("export", args)) => _handle_export(args),
         Some(("getmanifest", args)) => _handle_getmanifest(args, out),
+        Some(("getxml", args)) => _handle_getxml(args, out),
+        Some(("diffclass", args)) => _handle_diffclass(args, out),
         Some(("findrefs", args)) => _handle_findrefs(args, out),
+        Some(("findrefs-batch", args)) => _handle_findrefs_batch(args, out),
         _ => Err("Unknown command".to_owned()),
     }
 }
@@ -1154,7 +1522,10 @@ where
         Some(("liststring", args)) => _handle_liststring(args, &mut out),
         Some(("export", args)) => _handle_export(args),
         Some(("getmanifest", args)) => _handle_getmanifest(args, &mut out),
+        Some(("getxml", args)) => _handle_getxml(args, &mut out),
+        Some(("diffclass", args)) => _handle_diffclass(args, &mut out),
         Some(("findrefs", args)) => _handle_findrefs(args, &mut out),
+        Some(("findrefs-batch", args)) => _handle_findrefs_batch(args, &mut out),
         _ => Err("Unknown command".to_owned()),
     }
 }

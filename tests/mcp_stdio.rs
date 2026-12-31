@@ -165,10 +165,13 @@ fn exposes_six_documented_cli_wrappers() {
     assert_eq!(
         names,
         [
+            "diffclass",
             "export",
             "findrefs",
+            "findrefs_batch",
             "getclass",
             "getmanifest",
+            "getxml",
             "listclass",
             "listmethod",
             "liststring"

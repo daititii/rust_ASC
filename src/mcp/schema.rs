@@ -16,6 +16,11 @@ struct GetClass {
     classes: Option<Vec<String>>,
     /// Optional file containing class names, one per line.
     classes_file: Option<String>,
+    /// Optional method names to decompile instead of the entire class.
+    methods: Option<Vec<String>>,
+    /// Emit only class header, fields, and method signatures.
+    #[serde(default)]
+    skeleton: bool,
     /// Emit structured JSON with source and member reference metadata.
     #[serde(default)]
     json: bool,
@@ -32,6 +37,11 @@ struct ListClass {
     apk_path: String,
     /// Optional case sensitive class or package prefix.
     prefix: Option<String>,
+    /// Optional case insensitive substring filter over class descriptors.
+    filter: Option<String>,
+    /// Exclude synthetic lambda classes.
+    #[serde(default)]
+    no_lambda: bool,
     /// Emit class descriptors as a JSON array.
     #[serde(default)]
     json: bool,
@@ -104,22 +114,96 @@ struct FindRefs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetXml {
+    /// Path to the APK to analyze.
+    apk_path: String,
+    /// Entry path of the binary XML inside the APK.
+    xml_path: String,
+    /// Skip resources.arsc resource ID resolution.
+    #[serde(default)]
+    raw: bool,
+    /// Optional XML output file. Existing files are overwritten. Content is also returned.
+    output: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DiffClass {
+    /// Path to the baseline APK.
+    old_apk: String,
+    /// Path to the newer APK.
+    new_apk: String,
+    /// Optional case sensitive class or package prefix.
+    prefix: Option<String>,
+    /// Optional case insensitive substring filter over class descriptors.
+    filter: Option<String>,
+    /// Exclude synthetic lambda classes.
+    #[serde(default)]
+    no_lambda: bool,
+    /// Emit structured JSON diff.
+    #[serde(default)]
+    json: bool,
+    /// Positive worker count. Defaults to available CPU count.
+    thread: Option<usize>,
+    /// Optional diff output file. Existing files are overwritten. Content is also returned.
+    output: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FindRefsBatch {
+    /// APK files to search in order.
+    apk_paths: Vec<String>,
+    /// Reference target and match mode.
+    query: RefQuery,
+    /// Emit structured JSON reference records.
+    #[serde(default)]
+    json: bool,
+    /// Positive worker count. Defaults to available CPU count.
+    thread: Option<usize>,
+    /// Optional reference output file. Existing files are overwritten. Content is also returned.
+    output: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RefQuery {
     /// Find string constant references.
     String {
         /// Case sensitive string constant substring.
-        value: String,
-        /// Optional maximum character length for displayed string constants.
+        value: Option<String>,
+        /// Multiple case sensitive string constant substrings.
+        values: Option<Vec<String>>,
+        /// Optional maximum character length for displayed matched values.
         max_match: Option<usize>,
-        /// Omit matched string constant values from output.
+        /// Omit matched values from output.
         #[serde(default)]
         no_match: bool,
     },
     /// Find type references.
     Type {
         /// Case sensitive Dalvik type descriptor substring.
-        value: String,
+        value: Option<String>,
+        /// Multiple case sensitive Dalvik type descriptor substrings.
+        values: Option<Vec<String>>,
+        /// Optional maximum character length for displayed matched values.
+        max_match: Option<usize>,
+        /// Omit matched values from output.
+        #[serde(default)]
+        no_match: bool,
+    },
+    /// Find 32 bit integer constant references.
+    Int {
+        /// Integer constant in hex or decimal form.
+        value: Option<String>,
+        /// Multiple integer constants in hex or decimal form.
+        values: Option<Vec<String>>,
+        /// Optional maximum character length for displayed matched values.
+        max_match: Option<usize>,
+        /// Omit matched values from output.
+        #[serde(default)]
+        no_match: bool,
     },
     /// Find direct subclasses.
     Extends {
@@ -140,6 +224,11 @@ enum RefQuery {
         /// Match class_name as a case sensitive descriptor substring.
         #[serde(default)]
         fuzzy_class: bool,
+        /// Optional maximum character length for displayed matched values.
+        max_match: Option<usize>,
+        /// Omit matched values from output.
+        #[serde(default)]
+        no_match: bool,
     },
     /// Find field access references.
     Field {
@@ -150,6 +239,11 @@ enum RefQuery {
         /// Match class_name as a case sensitive descriptor substring.
         #[serde(default)]
         fuzzy_class: bool,
+        /// Optional maximum character length for displayed matched values.
+        max_match: Option<usize>,
+        /// Omit matched values from output.
+        #[serde(default)]
+        no_match: bool,
     },
 }
 
@@ -199,9 +293,21 @@ pub(super) fn tools() -> Vec<Tool> {
             "getmanifest",
             "Decode AndroidManifest.xml to formatted XML.",
         ),
+        tool::<GetXml>(
+            "getxml",
+            "Decode a binary XML entry and resolve resource IDs.",
+        ),
+        tool::<DiffClass>(
+            "diffclass",
+            "Compare class descriptors between two APK files.",
+        ),
         tool::<FindRefs>(
             "findrefs",
-            "Find methods that reference strings, types, methods, or fields.",
+            "Find methods that reference strings, types, ints, methods, or fields.",
+        ),
+        tool::<FindRefsBatch>(
+            "findrefs_batch",
+            "Run one findrefs query across multiple APK files.",
         ),
         tool::<Export>(
             "export",
@@ -222,7 +328,12 @@ impl Query {
             "listmethod" => listmethod(serde_json::from_value(args).map_err(invalid_args)?),
             "liststring" => liststring(serde_json::from_value(args).map_err(invalid_args)?),
             "getmanifest" => getmanifest(serde_json::from_value(args).map_err(invalid_args)?),
-            "findrefs" => findrefs(serde_json::from_value(args).map_err(invalid_args)?),
+            "getxml" => getxml(serde_json::from_value(args).map_err(invalid_args)?),
+            "diffclass" => diffclass(serde_json::from_value(args).map_err(invalid_args)?),
+            "findrefs" => findrefs(serde_json::from_value(args).map_err(invalid_args)?)?,
+            "findrefs_batch" => {
+                findrefs_batch(serde_json::from_value(args).map_err(invalid_args)?)?
+            }
             "export" => export(serde_json::from_value(args).map_err(invalid_args)?),
             _ => return Err("unknown tool".to_owned()),
         };
@@ -253,6 +364,15 @@ fn getclass(input: GetClass) -> Result<Vec<OsString>, String> {
     if input.json {
         args.push("--json".into());
     }
+    if input.skeleton {
+        args.push("--skeleton".into());
+    }
+    if let Some(methods) = input.methods {
+        for m in methods {
+            args.push("--method".into());
+            args.push(m.into());
+        }
+    }
     if let Some(classes_file) = input.classes_file {
         args.push("--classes-file".into());
         args.push(classes_file.into());
@@ -279,6 +399,12 @@ fn listclass(input: ListClass) -> Vec<OsString> {
     }
     if let Some(prefix) = input.prefix {
         args.push(format!("--prefix={prefix}").into());
+    }
+    if let Some(filter) = input.filter {
+        args.push(format!("--filter={filter}").into());
+    }
+    if input.no_lambda {
+        args.push("--no-lambda".into());
     }
     push_output(&mut args, input.output);
     args.push("--".into());
@@ -330,46 +456,124 @@ fn getmanifest(input: GetManifest) -> Vec<OsString> {
     args
 }
 
-fn findrefs(input: FindRefs) -> Vec<OsString> {
-    let mut args = vec!["findrefs".into()];
+fn getxml(input: GetXml) -> Vec<OsString> {
+    let mut args = vec!["getxml".into()];
+    if input.raw {
+        args.push("--raw".into());
+    }
+    push_output(&mut args, input.output);
+    args.push("--".into());
+    args.push(input.apk_path.into());
+    args.push(input.xml_path.into());
+    args
+}
+
+fn diffclass(input: DiffClass) -> Vec<OsString> {
+    let mut args = vec!["diffclass".into()];
     push_thread(&mut args, input.thread);
     if input.json {
         args.push("--json".into());
     }
-    args.push(input.apk_path.into());
-    match input.query {
+    if let Some(prefix) = input.prefix {
+        args.push(format!("--prefix={prefix}").into());
+    }
+    if let Some(filter) = input.filter {
+        args.push(format!("--filter={filter}").into());
+    }
+    if input.no_lambda {
+        args.push("--no-lambda".into());
+    }
+    push_output(&mut args, input.output);
+    args.push("--".into());
+    args.push(input.old_apk.into());
+    args.push(input.new_apk.into());
+    args
+}
+
+fn collect_values(single: Option<String>, multi: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if let Some(v) = single {
+        out.push(v);
+    }
+    if let Some(vs) = multi {
+        out.extend(vs);
+    }
+    if out.is_empty() {
+        return Err("invalid arguments: provide `value` or non-empty `values`".to_owned());
+    }
+    Ok(out)
+}
+
+fn push_display_opts(args: &mut Vec<OsString>, max_match: Option<usize>, no_match: bool) {
+    if let Some(max_match) = max_match {
+        args.push("--max-match".into());
+        args.push(max_match.to_string().into());
+    }
+    if no_match {
+        args.push("--no-match".into());
+    }
+}
+
+fn push_ref_query(
+    args: &mut Vec<OsString>,
+    query: RefQuery,
+    output: Option<String>,
+) -> Result<(), String> {
+    match query {
         RefQuery::String {
             value,
+            values,
             max_match,
             no_match,
         } => {
+            let values = collect_values(value, values)?;
             args.push("string".into());
-            if let Some(max_match) = max_match {
-                args.push("--max-match".into());
-                args.push(max_match.to_string().into());
-            }
-            if no_match {
-                args.push("--no-match".into());
-            }
-            push_output(&mut args, input.output);
+            push_display_opts(args, max_match, no_match);
+            push_output(args, output);
             args.push("--".into());
-            args.push(value.into());
+            for v in values {
+                args.push(v.into());
+            }
         }
-        RefQuery::Type { value } => {
+        RefQuery::Type {
+            value,
+            values,
+            max_match,
+            no_match,
+        } => {
+            let values = collect_values(value, values)?;
             args.push("type".into());
-            push_output(&mut args, input.output);
+            push_display_opts(args, max_match, no_match);
+            push_output(args, output);
             args.push("--".into());
-            args.push(value.into());
+            for v in values {
+                args.push(v.into());
+            }
+        }
+        RefQuery::Int {
+            value,
+            values,
+            max_match,
+            no_match,
+        } => {
+            let values = collect_values(value, values)?;
+            args.push("int".into());
+            push_display_opts(args, max_match, no_match);
+            push_output(args, output);
+            args.push("--".into());
+            for v in values {
+                args.push(v.into());
+            }
         }
         RefQuery::Extends { value } => {
             args.push("extends".into());
-            push_output(&mut args, input.output);
+            push_output(args, output);
             args.push("--".into());
             args.push(value.into());
         }
         RefQuery::Impl { value } => {
             args.push("impl".into());
-            push_output(&mut args, input.output);
+            push_output(args, output);
             args.push("--".into());
             args.push(value.into());
         }
@@ -377,18 +581,68 @@ fn findrefs(input: FindRefs) -> Vec<OsString> {
             name,
             class_name,
             fuzzy_class,
+            max_match,
+            no_match,
         } => {
-            push_member(&mut args, "method", name, class_name, fuzzy_class, input.output);
+            push_member(
+                args,
+                "method",
+                name,
+                class_name,
+                fuzzy_class,
+                max_match,
+                no_match,
+                output,
+            );
         }
         RefQuery::Field {
             name,
             class_name,
             fuzzy_class,
+            max_match,
+            no_match,
         } => {
-            push_member(&mut args, "field", name, class_name, fuzzy_class, input.output);
+            push_member(
+                args,
+                "field",
+                name,
+                class_name,
+                fuzzy_class,
+                max_match,
+                no_match,
+                output,
+            );
         }
     }
-    args
+    Ok(())
+}
+
+fn findrefs(input: FindRefs) -> Result<Vec<OsString>, String> {
+    let mut args = vec!["findrefs".into()];
+    push_thread(&mut args, input.thread);
+    if input.json {
+        args.push("--json".into());
+    }
+    args.push(input.apk_path.into());
+    push_ref_query(&mut args, input.query, input.output)?;
+    Ok(args)
+}
+
+fn findrefs_batch(input: FindRefsBatch) -> Result<Vec<OsString>, String> {
+    if input.apk_paths.is_empty() {
+        return Err("invalid arguments: `apk_paths` must not be empty".to_owned());
+    }
+    let mut args = vec!["findrefs-batch".into()];
+    push_thread(&mut args, input.thread);
+    if input.json {
+        args.push("--json".into());
+    }
+    for path in input.apk_paths {
+        args.push("--apk".into());
+        args.push(path.into());
+    }
+    push_ref_query(&mut args, input.query, input.output)?;
+    Ok(args)
 }
 
 fn export(input: Export) -> Vec<OsString> {
@@ -414,15 +668,19 @@ fn push_output(args: &mut Vec<OsString>, output: Option<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_member(
     args: &mut Vec<OsString>,
     kind: &str,
     name: Option<String>,
     class_name: Option<String>,
     fuzzy_class: bool,
+    max_match: Option<usize>,
+    no_match: bool,
     output: Option<String>,
 ) {
     args.push(kind.into());
+    push_display_opts(args, max_match, no_match);
     if let Some(class_name) = class_name {
         args.push(format!("--class={class_name}").into());
     }

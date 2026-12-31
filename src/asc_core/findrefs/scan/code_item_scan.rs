@@ -281,8 +281,43 @@ impl<'a> CodeItemScanner<'a> {
 
     // if mark is True, record correspond idx for offset
     fn _scan_code_item(&mut self, idx_type: &str, idxs: &HashSet<u32>, mark: bool) -> Vec<u32> {
-        let off_start = self.off_start as usize;
-        let submem = self.submem;
+        if idx_type == "int" {
+            let off_start = self.off_start as usize;
+            let raw = self.submem;
+            let raw_len = raw.len();
+            let mut matched_offset = Vec::new();
+            let mut mark_idx = Vec::new();
+            let mut start = 0usize;
+            while start + 2 <= raw_len {
+                let imm = match raw[start] {
+                    0x12 => Some(((raw[start + 1] as i8) >> 4) as i32 as u32),
+                    0x13 if start + 4 <= raw_len => {
+                        Some(i16::from_le_bytes([raw[start + 2], raw[start + 3]]) as i32 as u32)
+                    }
+                    0x14 if start + 6 <= raw_len => Some(u32::from_le_bytes([
+                        raw[start + 2],
+                        raw[start + 3],
+                        raw[start + 4],
+                        raw[start + 5],
+                    ])),
+                    0x15 if start + 4 <= raw_len => {
+                        Some((u16::from_le_bytes([raw[start + 2], raw[start + 3]]) as u32) << 16)
+                    }
+                    _ => None,
+                };
+                if let Some(val) = imm
+                    && idxs.contains(&val)
+                {
+                    matched_offset.push((start + off_start) as u32);
+                    if mark {
+                        mark_idx.push(val);
+                    }
+                }
+                start += 2;
+            }
+            self.mark_idx = mark_idx;
+            return matched_offset;
+        }
         let mut matched_offset = Vec::new();
         let mut mark_idx = Vec::new();
         self.mark_idx = Vec::new(); // reset, will reassign below

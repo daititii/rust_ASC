@@ -2,18 +2,62 @@
 
 pub use radguard::writer::{MemberKind, MemberReference};
 
+#[derive(Clone, Debug, Default)]
+pub struct DecompileOptions {
+    pub skeleton: bool,
+    pub methods: Vec<String>,
+}
+
+impl DecompileOptions {
+    pub fn is_full(&self) -> bool {
+        !self.skeleton && self.methods.is_empty()
+    }
+}
+
+pub fn decompile_with_options<'a>(
+    decompiler: &radguard::Decompiler<'a>,
+    dalvik_class_fmt: &str,
+    options: &DecompileOptions,
+) -> radguard::Result<Option<radguard::writer::SourceOutput>> {
+    if options.skeleton {
+        decompiler.decompile_class_skeleton(dalvik_class_fmt)
+    } else if !options.methods.is_empty() {
+        let names: Vec<&str> = options.methods.iter().map(String::as_str).collect();
+        decompiler.decompile_class_methods(dalvik_class_fmt, &names)
+    } else {
+        decompiler.decompile_class(dalvik_class_fmt)
+    }
+}
+
 /// Decompile a target class from an in-memory DEX using RadGuard.
 pub fn decompile_dex_bytes(dex_bytes: &[u8], dalvik_class_fmt: &str) -> String {
-    radguard::decompile_dex_bytes(dex_bytes, dalvik_class_fmt)
-        .map(|output| output.source)
-        .unwrap_or_else(|error| format!("/* RadGuard decompiler error: {error} */\n"))
+    decompile_dex_bytes_with_options(dex_bytes, dalvik_class_fmt, &DecompileOptions::default()).0
 }
 
 pub fn decompile_dex_bytes_with_metadata(
     dex_bytes: &[u8],
     dalvik_class_fmt: &str,
 ) -> (String, Vec<MemberReference>) {
-    radguard::decompile_dex_bytes(dex_bytes, dalvik_class_fmt)
+    decompile_dex_bytes_with_options(dex_bytes, dalvik_class_fmt, &DecompileOptions::default())
+}
+
+pub fn decompile_dex_bytes_with_options(
+    dex_bytes: &[u8],
+    dalvik_class_fmt: &str,
+    options: &DecompileOptions,
+) -> (String, Vec<MemberReference>) {
+    let result = radguard::Decompiler::parse(dex_bytes).and_then(|decompiler| {
+        Ok(match decompile_with_options(&decompiler, dalvik_class_fmt, options)? {
+            Some(output) => output,
+            None => radguard::writer::SourceOutput {
+                source: format!(
+                    "Error: Class {dalvik_class_fmt} not found in the reconstructed DEX."
+                ),
+                member_references: Vec::new(),
+            },
+        })
+    });
+    result
         .map(|output| (output.source, output.member_references))
         .unwrap_or_else(|error| {
             (

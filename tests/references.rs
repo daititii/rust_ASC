@@ -88,14 +88,7 @@ fn class_without_method_bodies_has_no_references() {
 
 #[test]
 fn search_does_not_require_a_decompiler() {
-    let find = FindRefInput {
-        string: Some("token".to_owned()),
-        type_: None,
-        method: None,
-        field: None,
-        extends: None,
-        impl_: None,
-    };
+    let find = FindRefInput::new(Some("token".to_owned()), None, None, None);
     let lines = AscHandler::new(false).findrefs(
         "fixture.dex",
         &make_dex(),

@@ -9,6 +9,7 @@ use quick_xml::events::Event;
 use quick_xml::{Reader, Writer};
 
 use crate::asc_client::apk::loader::_extract_zip_entry;
+use crate::asc_client::arsc::ResourceTable;
 
 fn _quiet_loguru() {
     // No-op in Rust: there is no loguru/androguard to silence.
@@ -42,8 +43,15 @@ fn _format_xml(xml: &str, pretty: bool) -> Result<String, String> {
         .map_err(|e| format!("cannot format AndroidManifest.xml as UTF-8: {}", e))
 }
 
-/// Get text representation of AndroidManifest.xml from APK
-pub fn get_manifest_xml(apk_path: &str, pretty: bool) -> Result<String, String> {
+fn decode_binary_xml(data: &[u8], entry_name: &str, pretty: bool) -> Result<String, String> {
+    _quiet_loguru();
+    let mut input = data;
+    let axml = AXML::new(&mut input, None)
+        .map_err(|e| format!("{entry_name} is not a valid binary XML: {}", e))?;
+    _format_xml(&axml.get_xml_string(), pretty)
+}
+
+fn mmap_apk(apk_path: &str) -> Result<memmap2::Mmap, String> {
     let fp = File::open(apk_path).map_err(|e| format!("cannot open APK: {}", e))?;
     let len = fp
         .metadata()
@@ -52,16 +60,36 @@ pub fn get_manifest_xml(apk_path: &str, pretty: bool) -> Result<String, String> 
     if len == 0 {
         return Err("EOCD not found".to_owned());
     }
-    let apk = unsafe {
+    unsafe {
         MmapOptions::new()
             .map(&fp)
-            .map_err(|e| format!("cannot memory-map APK: {}", e))?
-    };
-    let manifest_data = _extract_zip_entry(&apk, "AndroidManifest.xml")?;
+            .map_err(|e| format!("cannot memory-map APK: {}", e))
+    }
+}
 
-    _quiet_loguru();
-    let mut input = manifest_data.as_slice();
-    let axml = AXML::new(&mut input, None)
-        .map_err(|e| format!("AndroidManifest.xml is not a valid binary XML: {}", e))?;
-    _format_xml(&axml.get_xml_string(), pretty)
+/// Get text representation of AndroidManifest.xml from APK
+pub fn get_manifest_xml(apk_path: &str, pretty: bool) -> Result<String, String> {
+    let apk = mmap_apk(apk_path)?;
+    let manifest_data = _extract_zip_entry(&apk, "AndroidManifest.xml")?;
+    decode_binary_xml(&manifest_data, "AndroidManifest.xml", pretty)
+}
+
+/// Decode any binary XML entry (e.g. `res/layout/main.xml`) from an APK and
+/// optionally resolve `0x7fXXXXXX` resource IDs using `resources.arsc`.
+pub fn get_xml(
+    apk_path: &str,
+    entry_path: &str,
+    pretty: bool,
+    resolve_resources: bool,
+) -> Result<String, String> {
+    let apk = mmap_apk(apk_path)?;
+    let xml_data = _extract_zip_entry(&apk, entry_path)?;
+    let xml = decode_binary_xml(&xml_data, entry_path, pretty)?;
+    if resolve_resources
+        && let Ok(arsc_data) = _extract_zip_entry(&apk, "resources.arsc")
+    {
+        let table = ResourceTable::parse(&arsc_data);
+        return Ok(table.resolve_in_xml(&xml));
+    }
+    Ok(xml)
 }

@@ -10,7 +10,7 @@ use crate::asc_core::findrefs::findrefs_manager::{
     FindRefInput, FindRefManager, FindRefResult,
 };
 use crate::asc_core::utils::decompiler::{
-    decompile_dex_bytes, decompile_dex_bytes_with_metadata, MemberReference,
+    DecompileOptions, MemberReference, decompile_dex_bytes_with_options, decompile_with_options,
 };
 use crate::asc_core::utils::tinydex::DEX;
 
@@ -63,24 +63,8 @@ impl AscHandler {
 
     /// Extract and decompile the specified class.
     pub fn getclass(&self, dex_buf: &[u8], dalvik_class: &str) -> String {
-        let direct = decompile_dex_bytes(dex_buf, dalvik_class);
-        if !direct.starts_with("/* RadGuard decompiler error:")
-            && !direct.starts_with("Error: Class ")
-        {
-            if self.debug {
-                eprintln!("[Decompiler] path=direct class={dalvik_class}");
-            }
-            return direct;
-        }
-        if self.debug {
-            eprintln!(
-                "[Decompiler] path=fallback reason={} class={dalvik_class}",
-                direct.lines().next().unwrap_or("direct decompile failed")
-            );
-        }
-        let mut manager = DexManager::from_bytes(dex_buf.to_vec(), self.debug);
-        let new_dex_bytes = manager.extract_and_rebuild(dalvik_class);
-        decompile_dex_bytes(&new_dex_bytes, dalvik_class)
+        self.getclass_with_options(dex_buf, dalvik_class, &DecompileOptions::default())
+            .0
     }
 
     pub fn getclass_with_metadata(
@@ -88,7 +72,17 @@ impl AscHandler {
         dex_buf: &[u8],
         dalvik_class: &str,
     ) -> (String, Vec<MemberReference>) {
-        let (direct_source, direct_refs) = decompile_dex_bytes_with_metadata(dex_buf, dalvik_class);
+        self.getclass_with_options(dex_buf, dalvik_class, &DecompileOptions::default())
+    }
+
+    pub fn getclass_with_options(
+        &self,
+        dex_buf: &[u8],
+        dalvik_class: &str,
+        options: &DecompileOptions,
+    ) -> (String, Vec<MemberReference>) {
+        let (direct_source, direct_refs) =
+            decompile_dex_bytes_with_options(dex_buf, dalvik_class, options);
         if !direct_source.starts_with("/* RadGuard decompiler error:")
             && !direct_source.starts_with("Error: Class ")
         {
@@ -108,7 +102,7 @@ impl AscHandler {
         }
         let mut manager = DexManager::from_bytes(dex_buf.to_vec(), self.debug);
         let new_dex_bytes = manager.extract_and_rebuild(dalvik_class);
-        decompile_dex_bytes_with_metadata(&new_dex_bytes, dalvik_class)
+        decompile_dex_bytes_with_options(&new_dex_bytes, dalvik_class, options)
     }
 
     pub fn getclass_from_decompiler(
@@ -117,7 +111,22 @@ impl AscHandler {
         dex_buf: &[u8],
         dalvik_class: &str,
     ) -> (String, Vec<MemberReference>) {
-        match decompiler.decompile_class(dalvik_class) {
+        self.getclass_from_decompiler_with_options(
+            decompiler,
+            dex_buf,
+            dalvik_class,
+            &DecompileOptions::default(),
+        )
+    }
+
+    pub fn getclass_from_decompiler_with_options(
+        &self,
+        decompiler: &radguard::Decompiler<'_>,
+        dex_buf: &[u8],
+        dalvik_class: &str,
+        options: &DecompileOptions,
+    ) -> (String, Vec<MemberReference>) {
+        match decompile_with_options(decompiler, dalvik_class, options) {
             Ok(Some(output)) => {
                 if self.debug {
                     eprintln!("[Decompiler] path=direct class={dalvik_class}");
@@ -132,7 +141,7 @@ impl AscHandler {
                 }
                 let mut manager = DexManager::from_bytes(dex_buf.to_vec(), self.debug);
                 let new_dex_bytes = manager.extract_and_rebuild(dalvik_class);
-                decompile_dex_bytes_with_metadata(&new_dex_bytes, dalvik_class)
+                decompile_dex_bytes_with_options(&new_dex_bytes, dalvik_class, options)
             }
             Err(error) => {
                 if self.debug {
@@ -140,7 +149,7 @@ impl AscHandler {
                 }
                 let mut manager = DexManager::from_bytes(dex_buf.to_vec(), self.debug);
                 let new_dex_bytes = manager.extract_and_rebuild(dalvik_class);
-                decompile_dex_bytes_with_metadata(&new_dex_bytes, dalvik_class)
+                decompile_dex_bytes_with_options(&new_dex_bytes, dalvik_class, options)
             }
         }
     }
@@ -154,6 +163,7 @@ impl AscHandler {
         match find_type {
             "string" => dex.get_string(idx).value,
             "type" => dex.get_type(idx as u32).descriptor,
+            "int" => format!("0x{:08x}", idx as u32),
             "method" => {
                 let method = dex.get_method(idx as u32);
                 format!("{}->{}", method.cls().fullname, method.name())
@@ -299,6 +309,7 @@ impl AscHandler {
             "type" => &out.type_,
             "method" => &out.method,
             "field" => &out.field,
+            "int" => &out.ints,
             _ => return Vec::new(),
         };
 
@@ -308,11 +319,7 @@ impl AscHandler {
 
         let format_match = |idx: usize| -> String {
             let raw = self._format_matched_name(dex, find_type, idx);
-            if find_type == "string" {
-                truncate_chars(&raw, display.max_match)
-            } else {
-                raw
-            }
+            truncate_chars(&raw, display.max_match)
         };
 
         if !aggregate {

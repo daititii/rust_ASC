@@ -32,8 +32,8 @@ use memmap2::{Mmap, MmapOptions};
 
 use crate::asc_client::apk::dex_reader::{
     _dex_defines_class as _defines_class, class_defines_prefix_len, class_names_prefix_len,
-    list_dex_classes, list_dex_strings, write_dex_class_names as _write_classes,
-    write_dex_strings as _write_strings,
+    list_dex_classes, list_dex_classes_filtered, list_dex_strings,
+    write_dex_class_names_filtered as _write_classes_filtered, write_dex_strings as _write_strings,
 };
 use crate::asc_client::apk::loader::{
     _inflate_dex_into_with, _inflate_dex_prefix_into,
@@ -381,6 +381,15 @@ impl ApkHandler {
     /// List class descriptors as individual strings, preserving the row API.
     /// CLI consumers can use `for_each_class_chunk` to avoid collecting rows.
     pub fn list_classes(&self, prefix: Option<&str>) -> Result<Vec<String>, String> {
+        self.list_classes_filtered(prefix, None, false)
+    }
+
+    pub fn list_classes_filtered(
+        &self,
+        prefix: Option<&str>,
+        filter: Option<&str>,
+        no_lambda: bool,
+    ) -> Result<Vec<String>, String> {
         if self.max_workers == 0 {
             return Err("Worker count must be greater than zero".to_owned());
         }
@@ -401,13 +410,20 @@ impl ApkHandler {
             .as_deref()
             .filter(|prefix| prefix.is_ascii())
             .map(str::as_bytes);
+        let filter_lower = filter.map(str::to_lowercase);
         let mut rows = Vec::new();
         self._stream_dex_items(
             "class",
             |buf| {
                 // Keep record boundaries instead of splitting serialized CLI
                 // lines; the historical API does not validate descriptor syntax.
-                let names = list_dex_classes(buf, prefix.as_deref(), prefix_bytes)?;
+                let names = list_dex_classes_filtered(
+                    buf,
+                    prefix.as_deref(),
+                    prefix_bytes,
+                    filter_lower.as_deref(),
+                    no_lambda,
+                )?;
                 let count = names.len();
                 Ok((names.into_iter().map(String::into_bytes).collect(), count))
             },
@@ -644,7 +660,20 @@ impl ApkHandler {
     }
 
     /// Stream class names (one per line) in DEX declaration order.
-    pub fn for_each_class_chunk<E>(&self, prefix: Option<&str>, mut emit: E) -> Result<usize, String>
+    pub fn for_each_class_chunk<E>(&self, prefix: Option<&str>, emit: E) -> Result<usize, String>
+    where
+        E: FnMut(&[u8]) -> Result<(), String>,
+    {
+        self.for_each_class_chunk_filtered(prefix, None, false, emit)
+    }
+
+    pub fn for_each_class_chunk_filtered<E>(
+        &self,
+        prefix: Option<&str>,
+        filter: Option<&str>,
+        no_lambda: bool,
+        mut emit: E,
+    ) -> Result<usize, String>
     where
         E: FnMut(&[u8]) -> Result<(), String>,
     {
@@ -665,12 +694,20 @@ impl ApkHandler {
             .as_deref()
             .filter(|prefix| prefix.is_ascii())
             .map(str::as_bytes);
+        let filter_lower = filter.map(str::to_lowercase);
 
         self._stream_dex_items(
             "class",
             |buf| {
                 let mut names = Vec::new();
-                let count = _write_classes(buf, prefix.as_deref(), prefix_bytes, &mut names)?;
+                let count = _write_classes_filtered(
+                    buf,
+                    prefix.as_deref(),
+                    prefix_bytes,
+                    filter_lower.as_deref(),
+                    no_lambda,
+                    &mut names,
+                )?;
                 Ok((vec![names], count))
             },
             Some(&class_names_prefix_len),
@@ -964,6 +1001,19 @@ impl ApkHandler {
         dalvik_classes: &[String],
         include_metadata: bool,
     ) -> Result<BatchClassResult, String> {
+        self.try_get_classes_batch_with_options(
+            dalvik_classes,
+            include_metadata,
+            &crate::asc_core::utils::decompiler::DecompileOptions::default(),
+        )
+    }
+
+    pub fn try_get_classes_batch_with_options(
+        &self,
+        dalvik_classes: &[String],
+        include_metadata: bool,
+        options: &crate::asc_core::utils::decompiler::DecompileOptions,
+    ) -> Result<BatchClassResult, String> {
         use std::collections::{HashMap, HashSet};
         if dalvik_classes.is_empty() {
             return Ok(Vec::new());
@@ -974,11 +1024,10 @@ impl ApkHandler {
                 return Ok(vec![(cls.clone(), None)]);
             };
             let asc = crate::asc_client::asc_handler::AscHandler::new(self.debug);
-            let (source, refs) = if include_metadata {
-                asc.getclass_with_metadata(&dex_buf, cls)
-            } else {
-                (asc.getclass(&dex_buf, cls), Vec::new())
-            };
+            let (source, mut refs) = asc.getclass_with_options(&dex_buf, cls, options);
+            if !include_metadata {
+                refs.clear();
+            }
             return Ok(vec![(cls.clone(), Some((dex_name, source, refs)))]);
         }
 
@@ -1059,11 +1108,10 @@ impl ApkHandler {
                 else {
                     let asc = crate::asc_client::asc_handler::AscHandler::new(self.debug);
                     for cls in matched_in_dex {
-                        let (src, refs) = if include_metadata {
-                            asc.getclass_with_metadata(&arc_bytes, &cls)
-                        } else {
-                            (asc.getclass(&arc_bytes, &cls), Vec::new())
-                        };
+                        let (src, mut refs) = asc.getclass_with_options(&arc_bytes, &cls, options);
+                        if !include_metadata {
+                            refs.clear();
+                        }
                         decompiled_map.insert(cls, (dex_name.clone(), src, refs));
                     }
                     continue;
@@ -1072,8 +1120,12 @@ impl ApkHandler {
                 if pool_size <= 1 {
                     let asc = crate::asc_client::asc_handler::AscHandler::new(self.debug);
                     for cls in matched_in_dex {
-                        let (src, mut refs) =
-                            asc.getclass_from_decompiler(&decompiler, &arc_bytes, &cls);
+                        let (src, mut refs) = asc.getclass_from_decompiler_with_options(
+                            &decompiler,
+                            &arc_bytes,
+                            &cls,
+                            options,
+                        );
                         if !include_metadata {
                             refs.clear();
                         }
@@ -1092,11 +1144,13 @@ impl ApkHandler {
                                 chunk
                                     .iter()
                                     .map(|cls| {
-                                        let (src, mut refs) = asc.getclass_from_decompiler(
-                                            decompiler,
-                                            arc_bytes,
-                                            cls,
-                                        );
+                                        let (src, mut refs) = asc
+                                            .getclass_from_decompiler_with_options(
+                                                decompiler,
+                                                arc_bytes,
+                                                cls,
+                                                options,
+                                            );
                                         if !include_metadata {
                                             refs.clear();
                                         }

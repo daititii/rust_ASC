@@ -18,6 +18,7 @@
 //!   logic must live in `asc_core/utils`.
 pub(crate) mod apk;
 pub mod apk_handler;
+pub mod arsc;
 pub mod asc_handler;
 pub mod dex_container;
 pub mod manifest_handler;
