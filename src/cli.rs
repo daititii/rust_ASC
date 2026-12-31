@@ -624,6 +624,7 @@ fn _handle_export(args: &ArgMatches) -> Result<(), String> {
     let has_filter = prefix.is_some() || classes_whitelist.is_some();
     let expected_classes = classes_whitelist.clone();
     let matched_classes = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let prefix_excluded_classes = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
 
     let mut options = ExportOptions::default().with_threads(thread);
     if debug {
@@ -631,15 +632,20 @@ fn _handle_export(args: &ArgMatches) -> Result<(), String> {
     }
     if has_filter {
         let matched = std::sync::Arc::clone(&matched_classes);
+        let excluded = std::sync::Arc::clone(&prefix_excluded_classes);
         options = options.with_class_filter(move |descriptor| {
+            let in_whitelist = classes_whitelist
+                .as_ref()
+                .is_none_or(|set| set.contains(descriptor));
             if let Some(ref p) = prefix
                 && !descriptor.starts_with(p.as_str())
             {
+                if in_whitelist {
+                    excluded.lock().unwrap().insert(descriptor.to_owned());
+                }
                 return false;
             }
-            if let Some(ref set) = classes_whitelist
-                && !set.contains(descriptor)
-            {
+            if !in_whitelist {
                 return false;
             }
             matched.lock().unwrap().insert(descriptor.to_owned());
@@ -651,10 +657,26 @@ fn _handle_export(args: &ArgMatches) -> Result<(), String> {
 
     if let Some(expected) = expected_classes {
         let matched = matched_classes.lock().unwrap();
-        let mut missing: Vec<_> = expected.difference(&*matched).cloned().collect();
+        let excluded = prefix_excluded_classes.lock().unwrap();
+        let mut missing: Vec<_> = expected
+            .difference(&*matched)
+            .filter(|cls| !excluded.contains(*cls))
+            .cloned()
+            .collect();
+        let mut filtered_out: Vec<_> = expected
+            .intersection(&*excluded)
+            .cloned()
+            .collect();
         if !missing.is_empty() {
             missing.sort();
             return Err(format!("Class {} not found in APK.", missing.join(", ")));
+        }
+        if !filtered_out.is_empty() {
+            filtered_out.sort();
+            return Err(format!(
+                "Class {} excluded by --prefix filter.",
+                filtered_out.join(", ")
+            ));
         }
     }
     if has_filter && summary.classes == 0 {

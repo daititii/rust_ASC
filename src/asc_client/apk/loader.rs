@@ -33,7 +33,10 @@ pub(crate) fn _find_eocd(buf: &[u8]) -> Option<usize> {
     let search_start = buf.len().saturating_sub(65536 + 22);
     for pos in (search_start..=buf.len() - 22).rev() {
         if buf[pos..pos + 4] == *_EOCD_SIG {
-            return Some(pos);
+            let comment_len = _STRUCT_H::unpack_from(buf, pos + 20) as usize;
+            if pos + 22 + comment_len == buf.len() {
+                return Some(pos);
+            }
         }
     }
     None
@@ -42,8 +45,13 @@ pub(crate) fn _find_eocd(buf: &[u8]) -> Option<usize> {
 pub(crate) fn _parse_cd_dex_entries_checked(buf: &[u8]) -> Result<Vec<DexEntry>, String> {
     let eocd_off =
         _find_eocd(buf).ok_or_else(|| "cannot parse APK: invalid ZIP archive".to_owned())?;
-    let cd_size = _STRUCT_I::unpack_from(buf, eocd_off + 12) as usize;
-    let cd_off = _STRUCT_I::unpack_from(buf, eocd_off + 16) as usize;
+    let cd_size_raw = _STRUCT_I::unpack_from(buf, eocd_off + 12);
+    let cd_off_raw = _STRUCT_I::unpack_from(buf, eocd_off + 16);
+    if cd_size_raw == u32::MAX || cd_off_raw == u32::MAX {
+        return Err("cannot parse APK: ZIP64 archives are not supported".to_owned());
+    }
+    let cd_size = cd_size_raw as usize;
+    let cd_off = cd_off_raw as usize;
     if cd_off
         .checked_add(cd_size)
         .is_none_or(|end| end > buf.len())
@@ -58,8 +66,13 @@ pub(crate) fn _parse_cd_dex_entries(buf: &[u8]) -> Vec<DexEntry> {
         return Vec::new();
     };
 
-    let cd_size = _STRUCT_I::unpack_from(buf, eocd_off + 12) as usize;
-    let cd_off = _STRUCT_I::unpack_from(buf, eocd_off + 16) as usize;
+    let cd_size_raw = _STRUCT_I::unpack_from(buf, eocd_off + 12);
+    let cd_off_raw = _STRUCT_I::unpack_from(buf, eocd_off + 16);
+    if cd_size_raw == u32::MAX || cd_off_raw == u32::MAX {
+        return Vec::new();
+    }
+    let cd_size = cd_size_raw as usize;
+    let cd_off = cd_off_raw as usize;
     let Some(cd_end) = cd_off.checked_add(cd_size).filter(|&end| end <= buf.len()) else {
         return Vec::new();
     };
@@ -73,15 +86,19 @@ pub(crate) fn _parse_cd_dex_entries(buf: &[u8]) -> Vec<DexEntry> {
         let Some(found) = memchr::memmem::find(&buf[pos..cd_end], b"classes") else {
             break;
         };
-        let header_off = pos + found;
-        pos = header_off + 7;
-        let header_off = header_off.wrapping_sub(46);
-        if header_off < cd_off || buf[header_off..header_off + 4] != *_CD_SIG {
+        let name_start = pos + found;
+        pos = name_start + 7;
+        let Some(header_off) = name_start.checked_sub(46) else {
+            continue;
+        };
+        if header_off < cd_off
+            || header_off.checked_add(46).is_none_or(|end| end > cd_end)
+            || buf[header_off..header_off + 4] != *_CD_SIG
+        {
             continue;
         }
 
         let name_len = _STRUCT_H::unpack_from(buf, header_off + 28) as usize;
-        let name_start = pos - 7;
         let Some(name_end) = name_start
             .checked_add(name_len)
             .filter(|&end| end <= cd_end)
@@ -116,7 +133,7 @@ pub(crate) fn _parse_cd_dex_entries(buf: &[u8]) -> Vec<DexEntry> {
     // Fall back to a complete central-directory walk for valid but unusual ZIP
     // layouts where the name search cannot recover an entry header.
     let mut ptr = cd_off;
-    while ptr + 46 <= cd_end {
+    while ptr.checked_add(46).is_some_and(|end| end <= cd_end) {
         if buf[ptr..ptr + 4] != *_CD_SIG {
             break;
         }
@@ -132,7 +149,13 @@ pub(crate) fn _parse_cd_dex_entries(buf: &[u8]) -> Vec<DexEntry> {
             break;
         };
         let name_bytes = &buf[name_start..name_end];
-        if name_bytes.ends_with(_DEX_SUFFIX) && !name_bytes.contains(&b'/') {
+        if name_bytes.ends_with(_DEX_SUFFIX)
+            && !name_bytes.contains(&b'/')
+            && !seen_names
+                .iter()
+                .any(|name: &Vec<u8>| name.as_slice() == name_bytes)
+        {
+            seen_names.push(name_bytes.to_vec());
             entries.push(DexEntry {
                 name: String::from_utf8_lossy(name_bytes).to_string(),
                 uncomp_size: _STRUCT_I::unpack_from(buf, ptr + 24),
@@ -155,7 +178,7 @@ pub(crate) fn _parse_cd_dex_entries(buf: &[u8]) -> Vec<DexEntry> {
 
 fn _inflate_deflate_chunks(compressed: &[u8], stop_event: &AtomicBool) -> Option<Vec<u8>> {
     let mut decoder = DeflateDecoder::new(compressed);
-    let mut out = Vec::with_capacity(compressed.len() * 3);
+    let mut out = Vec::with_capacity(compressed.len().saturating_mul(3).min(64 << 20));
     let mut chunk_buf = vec![0u8; _DEFLATE_CHUNK];
 
     loop {
@@ -240,6 +263,9 @@ where
     }
 
     let total = entry.uncomp_size as usize;
+    if total == 0 {
+        return _inflate_dex_into_with(buf, entry, out, decompressor);
+    }
     // Low-level streaming API: `flate2`'s Read adapter copies through an
     // intermediate buffer, while `decompress` writes straight into `out`.
     let mut decoder = flate2::Decompress::new(false);
@@ -252,10 +278,10 @@ where
             out.truncate(produced);
             return Ok(());
         }
-        // Some APKs keep class descriptors near the end of the DEX. Streaming
-        // (flate2) decodes slower than the one-shot libdeflate path, so switch
-        // back when the saving would be small.
-        if round > 0 && target * 5 > total * 3 {
+        // Some APKs keep class descriptors near the end of the DEX, or contain
+        // a DEX 041 container. Streaming (flate2) decodes slower than the
+        // one-shot libdeflate path, so switch back when the saving would be small.
+        if target == total || (round > 0 && target.saturating_mul(5) > total.saturating_mul(3)) {
             return _inflate_dex_into_with(buf, entry, out, decompressor);
         }
         round += 1;
@@ -309,16 +335,36 @@ pub(crate) fn _inflate_dex_into_with(
         0 => out.extend_from_slice(comp_view),
         8 => {
             let size = entry.uncomp_size as usize;
-            out.reserve(size);
-            // SAFETY: `reserve` guarantees capacity for `size` bytes and every
-            // byte is written by the decompressor before it is observed.
-            unsafe { out.set_len(size) };
-            let actual_size = decompressor
-                .deflate_decompress(comp_view, out)
-                .map_err(|error| {
-                    format!("libdeflate cannot decompress {}: {error}", entry.name)
-                })?;
-            out.truncate(actual_size);
+            if size == 0 {
+                // Streaming ZIP entries with a data descriptor omit uncomp_size
+                // in the central directory; fall back to chunked inflate.
+                let mut decoder = DeflateDecoder::new(comp_view);
+                decoder
+                    .read_to_end(out)
+                    .map_err(|error| format!("flate2 cannot decompress {}: {error}", entry.name))?;
+            } else {
+                const MAX_DEX_BYTES: usize = 512 << 20;
+                if size > MAX_DEX_BYTES {
+                    return Err(format!(
+                        "refusing to allocate {size} bytes for {}",
+                        entry.name
+                    ));
+                }
+                // Zero-initialize rather than exposing uninitialized memory as
+                // `&mut [u8]` to libdeflater.
+                out.resize(size, 0);
+                let actual_size = match decompressor.deflate_decompress(comp_view, out) {
+                    Ok(actual_size) => actual_size,
+                    Err(error) => {
+                        out.clear();
+                        return Err(format!(
+                            "libdeflate cannot decompress {}: {error}",
+                            entry.name
+                        ));
+                    }
+                };
+                out.truncate(actual_size);
+            }
         }
         method => return Err(format!("unsupported compression method: {method}")),
     }
@@ -343,14 +389,8 @@ pub(crate) fn _inflate_dex(
         8 => match stop_event {
             // A single libdeflate call is faster when cancellation is unnecessary.
             None => {
-                let mut data = Vec::with_capacity(entry.uncomp_size as usize);
-                unsafe { data.set_len(entry.uncomp_size as usize) };
-                let actual_size = Decompressor::new()
-                    .deflate_decompress(comp_view, &mut data)
-                    .map_err(|error| {
-                        format!("libdeflate cannot decompress {}: {error}", entry.name)
-                    })?;
-                data.truncate(actual_size);
+                let mut data = Vec::new();
+                _inflate_dex_into_with(buf, entry, &mut data, &mut Decompressor::new())?;
                 data
             }
             Some(stop_event) => match _inflate_deflate_chunks(comp_view, stop_event) {
@@ -406,4 +446,76 @@ pub(crate) fn _extract_zip_entry(buf: &[u8], target_name: &str) -> Result<Vec<u8
     }
 
     Err(format!("{target_name} not found in APK"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libdeflater::{CompressionLvl, Compressor};
+
+    #[test]
+    fn parse_cd_dex_entries_handles_classes_before_offset_46() {
+        let mut buf = b"classes.dex".to_vec();
+        buf.extend_from_slice(&[0u8; 40]);
+        let mut eocd = vec![0u8; 22];
+        eocd[..4].copy_from_slice(_EOCD_SIG);
+        eocd[12..16].copy_from_slice(&(buf.len() as u32).to_le_bytes()); // cd_size
+        eocd[16..20].copy_from_slice(&0u32.to_le_bytes()); // cd_off = 0
+        buf.extend_from_slice(&eocd);
+
+        let entries = _parse_cd_dex_entries(&buf);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn find_eocd_ignores_fake_signature_inside_comment() {
+        let mut buf = vec![0u8; 22];
+        buf[..4].copy_from_slice(_EOCD_SIG);
+        let comment = b"fakePK\x05\x06tail";
+        buf[20..22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        buf.extend_from_slice(comment);
+
+        assert_eq!(_find_eocd(&buf), Some(0));
+    }
+
+    #[test]
+    fn inflate_handles_zero_uncomp_size_and_clears_buffer_on_error() {
+        let payload = b"dex\n035\0hello world";
+        let mut compressor = Compressor::new(CompressionLvl::new(6).unwrap());
+        let mut compressed = vec![0u8; compressor.deflate_compress_bound(payload.len())];
+        let comp_len = compressor.deflate_compress(payload, &mut compressed).unwrap();
+        compressed.truncate(comp_len);
+
+        let mut zip = Vec::new();
+        zip.extend_from_slice(_LH_SIG);
+        zip.extend_from_slice(&[0u8; 26]); // local header fixed fields (name_len=0, extra_len=0)
+        zip.extend_from_slice(&compressed);
+
+        let entry = DexEntry {
+            name: "classes.dex".to_owned(),
+            uncomp_size: 0,
+            comp_size: compressed.len() as u32,
+            local_header_off: 0,
+            comp_method: 8,
+        };
+        let mut out = Vec::new();
+        let mut decompressor = Decompressor::new();
+        _inflate_dex_into_with(&zip, &entry, &mut out, &mut decompressor).unwrap();
+        assert_eq!(out, payload);
+
+        // Corrupt deflate data with non-zero uncomp_size must leave `out` empty.
+        let mut bad_zip = Vec::new();
+        bad_zip.extend_from_slice(_LH_SIG);
+        bad_zip.extend_from_slice(&[0u8; 26]);
+        bad_zip.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        let bad_entry = DexEntry {
+            name: "bad.dex".to_owned(),
+            uncomp_size: 128,
+            comp_size: 4,
+            local_header_off: 0,
+            comp_method: 8,
+        };
+        assert!(_inflate_dex_into_with(&bad_zip, &bad_entry, &mut out, &mut decompressor).is_err());
+        assert!(out.is_empty());
+    }
 }

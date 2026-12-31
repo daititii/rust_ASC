@@ -130,6 +130,9 @@ impl<'a> StringLocator<'a> {
     }
 
     fn _match_string_offset(&self, string: &str) -> HashSet<u32> {
+        if string.is_empty() {
+            return HashSet::new();
+        }
         let buf = self.base.buf;
         let strdata_start = self.strdata_start as usize;
         let strdata_end = self.strdata_end as usize;
@@ -138,32 +141,60 @@ impl<'a> StringLocator<'a> {
         }
         let submem = &buf[strdata_start..strdata_end];
 
-        let finder = Finder::new(string.as_bytes());
+        // DEX string payloads use MUTF-8/CESU-8 (U+0000 -> C0 80, non-BMP ->
+        // surrogate pair). Encode non-ASCII queries so emoji and NUL match.
+        let needle = if string.is_ascii() && !string.bytes().any(|b| b == 0) {
+            std::borrow::Cow::Borrowed(string.as_bytes())
+        } else {
+            cesu8::to_java_cesu8(string)
+        };
+        let finder = Finder::new(needle.as_ref());
         let stridx_map = &self.stridx_map;
         let mut located_idx = HashSet::new();
-        let mut last_idx = u32::MAX;
+        let mut last_entry_off = usize::MAX;
 
         for match_ in finder.find_iter(submem) {
             // fix issue for https://github.com/MG1937/rust_ASC/issues/8
-            // 20261023
-            // str idx order is independent of str data off
-            // str_idx0 -> 0x100 ; 0x100 off = aaa
-            // str_idx1 -> 0x300 ; 0x200 off = bbb
-            // str_idx2 -> 0x200 ; 0x300 off = ccc
-            // old logic will try to match string from str data area, assume we match bbb
-            // and should get str_idx2, but old logic assume str idx order is related with str data off,
-            // if we find next \x00 pos and locate stridx by this pos, then return stridx - 1 would be the idx we want.
-            //
-            // new logic goto find current pos's correspond idx directly
-            // stridx_map encode str_offset & str_idx by [str_offset as u64 << 32 | str_idx]
-            let offset = (strdata_start + match_) as u64;
-            let pos = stridx_map.partition_point(|&entry| entry >> 32 <= offset);
-            let Some(idx) = pos.checked_sub(1).map(|index| stridx_map[index] as u32) else {
+            // str idx order is independent of str data off; map each byte hit
+            // back to the owning string_data_item via sorted (off << 32 | idx).
+            let offset = strdata_start + match_;
+            let pos = stridx_map.partition_point(|&entry| (entry >> 32) <= offset as u64);
+            let Some(mut k) = pos.checked_sub(1) else {
                 continue;
             };
-            if idx != last_idx {
-                last_idx = idx;
-                located_idx.insert(idx);
+            let entry_off = (stridx_map[k] >> 32) as usize;
+            if entry_off == last_entry_off {
+                continue;
+            }
+            // Skip the ULEB128 utf16_size prefix so length bytes cannot match.
+            let mut p = entry_off;
+            while p < buf.len() && buf[p] & 0x80 != 0 {
+                p += 1;
+            }
+            let Some(payload_start) = p.checked_add(1) else {
+                continue;
+            };
+            let Some(match_end) = offset
+                .checked_add(needle.len())
+                .filter(|&end| end <= strdata_end)
+            else {
+                continue;
+            };
+            if offset < payload_start {
+                continue;
+            }
+            // Reject hits past the terminating NUL (e.g. terminator bytes or
+            // interleaved non-string sections).
+            if memchr::memchr(0, &buf[payload_start..match_end]).is_some() {
+                continue;
+            }
+            last_entry_off = entry_off;
+            loop {
+                located_idx.insert(stridx_map[k] as u32);
+                if k == 0 || (stridx_map[k - 1] >> 32) as usize != entry_off {
+                    break;
+                }
+                k -= 1;
             }
         }
         located_idx

@@ -3,7 +3,7 @@
 use crate::asc_core::findrefs::locator::base_locator::{_debug_log, BaseLocator};
 use crate::asc_core::findrefs::locator::string_locator::StringLocator;
 use crate::asc_core::findrefs::locator::type_locator::TypeLocator;
-use crate::asc_core::utils::structs::{_STRUCT_HHI, _STRUCT_I};
+use crate::asc_core::utils::structs::_STRUCT_HHI;
 use crate::asc_core::utils::tinydex::DEX;
 use std::collections::HashSet;
 use std::time::Instant;

@@ -198,6 +198,8 @@ fn exposes_six_documented_cli_wrappers() {
             .unwrap();
         if ["listclass", "listmethod", "liststring"].contains(&tool["name"].as_str().unwrap()) {
             assert!(output.contains("stdout is empty."));
+        } else if tool["name"].as_str().unwrap() == "export" {
+            assert!(output.contains("Directory where exported Java pseudocode files are written."));
         } else {
             assert!(output.contains("Content is also returned."));
         }

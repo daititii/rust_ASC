@@ -167,14 +167,14 @@ pub struct CodeItemScanner<'a> {
 
 impl<'a> CodeItemScanner<'a> {
     pub fn new(insn_locator: &InsnLocator<'a>) -> Self {
-        let off_start = insn_locator.code_item_start;
-        let off_end = insn_locator.code_item_end;
         let buf = insn_locator.base.buf;
+        let off_end = (insn_locator.code_item_end as usize).min(buf.len());
+        let off_start = (insn_locator.code_item_start as usize).min(off_end);
         CodeItemScanner {
-            off_start,
-            off_end,
+            off_start: off_start as u32,
+            off_end: off_end as u32,
             buf,
-            submem: &buf[off_start as usize .. off_end as usize],
+            submem: &buf[off_start..off_end],
             mark_idx: Vec::new(),
         }
     }

@@ -39,7 +39,7 @@ impl IndexHandler {
         IndexHandler {
             should_break: false,
             bytecode: Vec::new(),
-            pc_bound: 0xffff,
+            pc_bound: usize::MAX,
             mapper,
             reverse_mapper,
         }
@@ -74,7 +74,7 @@ impl IndexHandler {
 
     pub fn setBytecode(&mut self, bytecode: Vec<u8>) {
         self.bytecode = bytecode;
-        self.pc_bound = 0xffff;
+        self.pc_bound = usize::MAX;
         self.should_break = false;
     }
 }
@@ -98,12 +98,17 @@ impl DvmHandler for IndexHandler {
             if dvmopcode.vflag & VerifyFlag::kVerifySwitchTargets != 0
                 || dvmopcode.vflag & VerifyFlag::kVerifyArrayData != 0
             {
-                // packed-switch/sparse-switch/fill-array-data issue
-                // They all use +BBBBBBBB relative offset to data payloads at the end of the method
-                // The offset is in 16-bit code units (so we multiply by 2 for byte offset)
-                let bound = pc + (get_vreg_b(&self.bytecode, pc, dvmopcode).unwrap_or(0) as usize) * 2;
-                self.pc_bound = if bound < self.pc_bound { bound } else { self.pc_bound };
-                // println!("pc boundary >> {}", bound);
+                // packed-switch/sparse-switch/fill-array-data use signed
+                // +BBBBBBBB relative offsets in 16-bit code units.
+                if let Some(raw_off) = get_vreg_b(&self.bytecode, pc, dvmopcode) {
+                    let rel = (raw_off as u32) as i32;
+                    if rel > 0 {
+                        let bound = pc.saturating_add((rel as usize).saturating_mul(2));
+                        if bound < self.pc_bound {
+                            self.pc_bound = bound;
+                        }
+                    }
+                }
             }
             return None; // dont care
         }

@@ -158,7 +158,7 @@ enum RefQuery {
 struct Export {
     /// Path to the APK to analyze.
     apk_path: String,
-    /// Directory where exported Java pseudocode files are written. Content is also returned.
+    /// Directory where exported Java pseudocode files are written.
     output: String,
     /// Optional case sensitive class or package prefix.
     prefix: Option<String>,
@@ -258,6 +258,7 @@ fn getclass(input: GetClass) -> Result<Vec<OsString>, String> {
         args.push(classes_file.into());
     }
     push_output(&mut args, input.output);
+    args.push("--".into());
     args.push(input.apk_path.into());
     if let Some(class_name) = input.class_name {
         args.push(class_name.into());
@@ -277,11 +278,11 @@ fn listclass(input: ListClass) -> Vec<OsString> {
         args.push("--json".into());
     }
     if let Some(prefix) = input.prefix {
-        args.push("--prefix".into());
-        args.push(prefix.into());
+        args.push(format!("--prefix={prefix}").into());
     }
-    args.push(input.apk_path.into());
     push_output(&mut args, input.output);
+    args.push("--".into());
+    args.push(input.apk_path.into());
     args
 }
 
@@ -322,8 +323,10 @@ fn liststring(input: ListString) -> Vec<OsString> {
 }
 
 fn getmanifest(input: GetManifest) -> Vec<OsString> {
-    let mut args = vec!["getmanifest".into(), input.apk_path.into()];
+    let mut args = vec!["getmanifest".into()];
     push_output(&mut args, input.output);
+    args.push("--".into());
+    args.push(input.apk_path.into());
     args
 }
 
@@ -348,32 +351,43 @@ fn findrefs(input: FindRefs) -> Vec<OsString> {
             if no_match {
                 args.push("--no-match".into());
             }
+            push_output(&mut args, input.output);
+            args.push("--".into());
             args.push(value.into());
         }
         RefQuery::Type { value } => {
             args.push("type".into());
+            push_output(&mut args, input.output);
+            args.push("--".into());
             args.push(value.into());
         }
         RefQuery::Extends { value } => {
             args.push("extends".into());
+            push_output(&mut args, input.output);
+            args.push("--".into());
             args.push(value.into());
         }
         RefQuery::Impl { value } => {
             args.push("impl".into());
+            push_output(&mut args, input.output);
+            args.push("--".into());
             args.push(value.into());
         }
         RefQuery::Method {
             name,
             class_name,
             fuzzy_class,
-        } => push_member(&mut args, "method", name, class_name, fuzzy_class),
+        } => {
+            push_member(&mut args, "method", name, class_name, fuzzy_class, input.output);
+        }
         RefQuery::Field {
             name,
             class_name,
             fuzzy_class,
-        } => push_member(&mut args, "field", name, class_name, fuzzy_class),
+        } => {
+            push_member(&mut args, "field", name, class_name, fuzzy_class, input.output);
+        }
     }
-    push_output(&mut args, input.output);
     args
 }
 
@@ -381,13 +395,13 @@ fn export(input: Export) -> Vec<OsString> {
     let mut args = vec!["export".into()];
     push_thread(&mut args, input.thread);
     if let Some(prefix) = input.prefix {
-        args.push("--prefix".into());
-        args.push(prefix.into());
+        args.push(format!("--prefix={prefix}").into());
     }
     if let Some(classes_file) = input.classes_file {
         args.push("--classes-file".into());
         args.push(classes_file.into());
     }
+    args.push("--".into());
     args.push(input.apk_path.into());
     args.push(input.output.into());
     args
@@ -406,17 +420,19 @@ fn push_member(
     name: Option<String>,
     class_name: Option<String>,
     fuzzy_class: bool,
+    output: Option<String>,
 ) {
     args.push(kind.into());
-    if let Some(name) = name {
-        args.push(name.into());
-    }
     if let Some(class_name) = class_name {
-        args.push("--class".into());
-        args.push(class_name.into());
+        args.push(format!("--class={class_name}").into());
     }
     if fuzzy_class {
         args.push("--fuzzy-class".into());
+    }
+    push_output(args, output);
+    if let Some(name) = name {
+        args.push("--".into());
+        args.push(name.into());
     }
 }
 

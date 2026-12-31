@@ -43,6 +43,11 @@ impl DvmInterpreter {
         let mut pc = 0;
         while flow_len > pc {
             let opcode = bytecode[pc];
+            // Payload headers (0x0100 packed-switch, 0x0200 sparse-switch,
+            // 0x0300 fill-array-data) share primary byte 0x00 with nop.
+            if opcode == 0x00 && bytecode.get(pc + 1).is_some_and(|&hi| matches!(hi, 1..=3)) {
+                break;
+            }
             if !dvm_opcode::opcodes.contains_key(&opcode) {
                 // We reached a payload data section (like array-data or switch-data)
                 // This should only happen if the handler failed to bound the PC correctly,
@@ -51,6 +56,10 @@ impl DvmInterpreter {
             }
 
             let dvmopcode = &dvm_opcode::opcodes[&opcode];
+            let insn_bytes = dvmopcode.oplen as usize * WORD;
+            if insn_bytes == 0 || pc.checked_add(insn_bytes).is_none_or(|end| end > flow_len) {
+                break;
+            }
             let mut handler_result: Option<u32> = None;
 
             // Allow handlers to signal early termination
@@ -66,7 +75,7 @@ impl DvmInterpreter {
                 break;
             }
 
-            pc += dvmopcode.oplen as usize * WORD;
+            pc += insn_bytes;
         }
     }
 }

@@ -2,10 +2,9 @@
 
 use std::collections::HashSet;
 
-use crate::asc_core::utils::leb128::read_sleb128;
-use crate::asc_core::utils::leb128::read_uleb128_fast;
-use crate::asc_core::utils::leb128::write_sleb128;
-use crate::asc_core::utils::leb128::write_uleb128;
+use crate::asc_core::utils::leb128::{
+    try_read_sleb128, try_read_uleb128, write_sleb128, write_uleb128,
+};
 
 // Types that contain indices:
 // 0x17 = STRING
@@ -56,6 +55,8 @@ pub enum DebugOpcode {
     Other(u8),                                            // others: opcode only
 }
 
+const MAX_ENCODED_VALUE_DEPTH: usize = 64;
+
 pub fn parse_encoded_value(
     data: &[u8],
     pos: usize,
@@ -64,6 +65,21 @@ pub fn parse_encoded_value(
     hlw_fields: &mut HashSet<u32>,
     hlw_methods: &mut HashSet<u32>,
 ) -> (usize, EncodedValue) {
+    parse_encoded_value_depth(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods, 0)
+}
+
+fn parse_encoded_value_depth(
+    data: &[u8],
+    pos: usize,
+    hlw_strs: &mut HashSet<u32>,
+    hlw_types: &mut HashSet<u32>,
+    hlw_fields: &mut HashSet<u32>,
+    hlw_methods: &mut HashSet<u32>,
+    depth: usize,
+) -> (usize, EncodedValue) {
+    if depth >= MAX_ENCODED_VALUE_DEPTH || pos >= data.len() {
+        return (0, EncodedValue::NullBool(0x1E, 0));
+    }
     let start = pos;
     let header = data[pos];
     let mut pos = pos + 1;
@@ -71,7 +87,10 @@ pub fn parse_encoded_value(
     let value_arg = header >> 5;
 
     if value_type == 0x17 || value_type == 0x18 || value_type == 0x19 || value_type == 0x1A || value_type == 0x1B {
-        let size = (value_arg + 1) as usize;
+        let size = (value_arg + 1).min(4) as usize;
+        if pos.checked_add(size).is_none_or(|end| end > data.len()) {
+            return (pos - start, EncodedValue::NullBool(0x1E, 0));
+        }
         let mut idx: u32 = 0;
         for i in 0..size {
             idx |= (data[pos + i] as u32) << (i * 8);
@@ -90,11 +109,14 @@ pub fn parse_encoded_value(
     }
 
     if value_type == 0x1C { // ARRAY
-        let (size, c) = read_uleb128_fast(data, pos);
+        let Some((size, c)) = try_read_uleb128(data, pos) else {
+            return (pos - start, EncodedValue::NullBool(0x1E, 0));
+        };
         pos += c;
         let mut elements = Vec::new();
         for _ in 0..size {
-            let (c, elem) = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods);
+            let (c, elem) = parse_encoded_value_depth(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods, depth + 1);
+            if c == 0 { break; }
             pos += c;
             elements.push(elem);
         }
@@ -102,17 +124,24 @@ pub fn parse_encoded_value(
     }
 
     if value_type == 0x1D { // ANNOTATION
-        let (type_idx, c) = read_uleb128_fast(data, pos);
+        let Some((type_idx, c)) = try_read_uleb128(data, pos) else {
+            return (pos - start, EncodedValue::NullBool(0x1E, 0));
+        };
         pos += c;
         hlw_types.insert(type_idx as u32);
-        let (size, c) = read_uleb128_fast(data, pos);
+        let Some((size, c)) = try_read_uleb128(data, pos) else {
+            return (pos - start, EncodedValue::NullBool(0x1E, 0));
+        };
         pos += c;
         let mut elements = Vec::new();
         for _ in 0..size {
-            let (name_idx, c) = read_uleb128_fast(data, pos);
+            let Some((name_idx, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
             hlw_strs.insert(name_idx as u32);
-            let (c, elem) = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods);
+            let (c, elem) = parse_encoded_value_depth(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods, depth + 1);
+            if c == 0 { break; }
             pos += c;
             elements.push((name_idx as u32, elem));
         }
@@ -125,6 +154,9 @@ pub fn parse_encoded_value(
 
     // Primitive types (BYTE, SHORT, CHAR, INT, LONG, FLOAT, DOUBLE)
     let size = (value_arg + 1) as usize;
+    if pos.checked_add(size).is_none_or(|end| end > data.len()) {
+        return (pos - start, EncodedValue::NullBool(0x1E, 0));
+    }
     let val = data[pos..pos + size].to_vec();
     pos += size;
     (pos - start, EncodedValue::Primitive(value_type, val))
@@ -138,11 +170,16 @@ pub fn parse_encoded_array(
     hlw_fields: &mut HashSet<u32>,
     hlw_methods: &mut HashSet<u32>,
 ) -> Vec<EncodedValue> {
-    let (size, mut c) = read_uleb128_fast(data, pos);
+    let Some((size, c)) = try_read_uleb128(data, pos) else {
+        return Vec::new();
+    };
     let mut pos = pos + c;
     let mut elements = Vec::new();
     for _ in 0..size {
-        let (c, elem) = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods);
+        let (c, elem) = parse_encoded_value_depth(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods, 0);
+        if c == 0 {
+            break;
+        }
         pos += c;
         elements.push(elem);
     }
@@ -158,17 +195,26 @@ pub fn parse_encoded_annotation(
     hlw_methods: &mut HashSet<u32>,
 ) -> (usize, EncodedAnnotation) {
     let start = pos;
-    let (type_idx, mut c) = read_uleb128_fast(data, pos);
+    let Some((type_idx, c)) = try_read_uleb128(data, pos) else {
+        return (0, EncodedAnnotation { type_idx: 0, elements: Vec::new() });
+    };
     let mut pos = pos + c;
     hlw_types.insert(type_idx as u32);
-    let (size, c) = read_uleb128_fast(data, pos);
+    let Some((size, c)) = try_read_uleb128(data, pos) else {
+        return (pos - start, EncodedAnnotation { type_idx: type_idx as u32, elements: Vec::new() });
+    };
     pos += c;
     let mut elements = Vec::new();
     for _ in 0..size {
-        let (name_idx, c) = read_uleb128_fast(data, pos);
+        let Some((name_idx, c)) = try_read_uleb128(data, pos) else {
+            break;
+        };
         pos += c;
         hlw_strs.insert(name_idx as u32);
-        let (c, elem) = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods);
+        let (c, elem) = parse_encoded_value_depth(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods, 0);
+        if c == 0 {
+            break;
+        }
         pos += c;
         elements.push((name_idx as u32, elem));
     }
@@ -183,7 +229,13 @@ pub fn parse_annotation_item(
     hlw_fields: &mut HashSet<u32>,
     hlw_methods: &mut HashSet<u32>,
 ) -> AnnotationItem {
-    let visibility = data[off];
+    let Some(&visibility) = data.get(off) else {
+        return AnnotationItem {
+            visibility: 0,
+            annotation: EncodedAnnotation { type_idx: 0, elements: Vec::new() },
+            size: 0,
+        };
+    };
     let (size, annotation) = parse_encoded_annotation(
         data,
         off + 1,
@@ -276,8 +328,12 @@ pub fn rebuild_encoded_value(elem: &EncodedValue, im: &IndexMapper) -> Vec<u8> {
         }
 
         EncodedValue::Primitive(value_type, val) => {
-            out.push((((val.len() - 1) as u8) << 5) | value_type);
-            out.extend(val);
+            if val.is_empty() {
+                out.push(0x1E); // VALUE_NULL fallback for invalid empty primitive
+            } else {
+                out.push((((val.len() - 1) as u8) << 5) | value_type);
+                out.extend(val);
+            }
         }
     }
 
@@ -323,14 +379,28 @@ pub fn parse_debug_info(
     hlw_types: &mut HashSet<u32>,
 ) -> DebugInfo {
     let mut pos = pos;
-    let (line_start, c) = read_uleb128_fast(data, pos);
+    let Some((line_start, c)) = try_read_uleb128(data, pos) else {
+        return DebugInfo {
+            line_start: 0,
+            parameter_names: Vec::new(),
+            opcodes: Vec::new(),
+        };
+    };
     pos += c;
-    let (parameters_size, c) = read_uleb128_fast(data, pos);
+    let Some((parameters_size, c)) = try_read_uleb128(data, pos) else {
+        return DebugInfo {
+            line_start,
+            parameter_names: Vec::new(),
+            opcodes: Vec::new(),
+        };
+    };
     pos += c;
 
     let mut parameter_names = Vec::new();
     for _ in 0..parameters_size {
-        let (name_idx, c) = read_uleb128_fast(data, pos); // actually uleb128p1
+        let Some((name_idx, c)) = try_read_uleb128(data, pos) else {
+            break;
+        };
         pos += c;
         parameter_names.push(name_idx);
         if name_idx != 0 {
@@ -339,7 +409,7 @@ pub fn parse_debug_info(
     }
 
     let mut opcodes = Vec::new();
-    loop {
+    while pos < data.len() {
         let opcode = data[pos];
         pos += 1;
         if opcode == 0x00 {
@@ -348,34 +418,52 @@ pub fn parse_debug_info(
             break;
         } else if opcode == 0x01 {
             // DBG_ADVANCE_PC
-            let (addr_diff, c) = read_uleb128_fast(data, pos);
+            let Some((addr_diff, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
             opcodes.push(DebugOpcode::AdvancePC(addr_diff));
         } else if opcode == 0x02 {
             // DBG_ADVANCE_LINE
-            let (line_diff, c) = read_sleb128(data, pos);
+            let Some((line_diff, c)) = try_read_sleb128(data, pos) else {
+                break;
+            };
             pos += c;
             opcodes.push(DebugOpcode::AdvanceLine(line_diff));
         } else if opcode == 0x03 {
             // DBG_START_LOCAL
-            let (v_reg, c) = read_uleb128_fast(data, pos);
+            let Some((v_reg, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
-            let (name_idx, c) = read_uleb128_fast(data, pos); // uleb128p1
+            let Some((name_idx, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
-            let (type_idx, c) = read_uleb128_fast(data, pos); // uleb128p1
+            let Some((type_idx, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
             if name_idx != 0 { hlw_strs.insert((name_idx - 1) as u32); }
             if type_idx != 0 { hlw_types.insert((type_idx - 1) as u32); }
             opcodes.push(DebugOpcode::StartLocal(v_reg, name_idx, type_idx));
         } else if opcode == 0x04 {
             // DBG_START_LOCAL_EXTENDED
-            let (v_reg, c) = read_uleb128_fast(data, pos);
+            let Some((v_reg, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
-            let (name_idx, c) = read_uleb128_fast(data, pos); // uleb128p1
+            let Some((name_idx, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
-            let (type_idx, c) = read_uleb128_fast(data, pos); // uleb128p1
+            let Some((type_idx, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
-            let (sig_idx, c) = read_uleb128_fast(data, pos); // uleb128p1
+            let Some((sig_idx, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
             if name_idx != 0 { hlw_strs.insert((name_idx - 1) as u32); }
             if type_idx != 0 { hlw_types.insert((type_idx - 1) as u32); }
@@ -383,17 +471,23 @@ pub fn parse_debug_info(
             opcodes.push(DebugOpcode::StartLocalExtended(v_reg, name_idx, type_idx, sig_idx));
         } else if opcode == 0x05 {
             // DBG_END_LOCAL
-            let (v_reg, c) = read_uleb128_fast(data, pos);
+            let Some((v_reg, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
             opcodes.push(DebugOpcode::EndLocal(v_reg));
         } else if opcode == 0x06 {
             // DBG_RESTART_LOCAL
-            let (v_reg, c) = read_uleb128_fast(data, pos);
+            let Some((v_reg, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
             opcodes.push(DebugOpcode::RestartLocal(v_reg));
         } else if opcode == 0x09 {
             // DBG_SET_FILE
-            let (name_idx, c) = read_uleb128_fast(data, pos); // uleb128p1
+            let Some((name_idx, c)) = try_read_uleb128(data, pos) else {
+                break;
+            };
             pos += c;
             if name_idx != 0 { hlw_strs.insert((name_idx - 1) as u32); }
             opcodes.push(DebugOpcode::SetFile(name_idx));
@@ -415,20 +509,24 @@ fn map_debug_name_idx(name_idx: u64, im: &IndexMapper) -> u64 {
         return 0;
     }
     let orig_idx = (name_idx - 1) as usize;
-    let s = if orig_idx < im.origin_strings.len() {
-        &im.origin_strings[orig_idx]
-    } else {
-        ""
+    let Some(s) = im.origin_strings.get(orig_idx) else {
+        return 0;
     };
-    (*im.str_restruct_idx.get(s).unwrap_or(&0) + 1) as u64
+    im.str_restruct_idx
+        .get(s)
+        .map(|&idx| idx as u64 + 1)
+        .unwrap_or(0)
 }
 
 fn map_debug_type_idx(type_idx: u64, im: &IndexMapper) -> u64 {
     if type_idx == 0 {
         return 0;
     }
-    let orig_idx = type_idx - 1;
-    (*im.type_restruct_idx.get(&(orig_idx as u32)).unwrap_or(&0) + 1) as u64
+    let orig_idx = (type_idx - 1) as u32;
+    im.type_restruct_idx
+        .get(&orig_idx)
+        .map(|&idx| idx as u64 + 1)
+        .unwrap_or(0)
 }
 
 pub fn rebuild_debug_info(info: &DebugInfo, im: &IndexMapper) -> Vec<u8> {
@@ -436,18 +534,7 @@ pub fn rebuild_debug_info(info: &DebugInfo, im: &IndexMapper) -> Vec<u8> {
     out.extend(write_uleb128(info.line_start));
     out.extend(write_uleb128(info.parameter_names.len() as u64));
     for name_idx in &info.parameter_names {
-        if *name_idx == 0 {
-            out.extend(write_uleb128(0));
-        } else {
-            let orig_idx = (*name_idx - 1) as usize;
-            let s = if orig_idx < im.origin_strings.len() {
-                &im.origin_strings[orig_idx]
-            } else {
-                ""
-            };
-            let new_idx = im.str_restruct_idx.get(s).unwrap_or(&0);
-            out.extend(write_uleb128((*new_idx + 1) as u64));
-        }
+        out.extend(write_uleb128(map_debug_name_idx(*name_idx, im)));
     }
 
     for op in &info.opcodes {

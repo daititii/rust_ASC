@@ -195,17 +195,27 @@ impl<'a> DexIndexMapper<'a> {
     }
 
     fn _add_type_restruct(&mut self, desc_idx: u32, origin_idx: Option<u32>) -> u32 {
-        // return mapped type idx
-        let key = match origin_idx {
-            Some(idx) => (idx as i64, -1i64),
-            None => (-1i64, desc_idx as i64),
-        };
-        if let Some(&idx) = self.type_restruct_idx.get(&key) {
+        // Deduplicate by descriptor index across both origin-indexed and
+        // string-resolved paths so type_restruct never emits duplicate type_ids.
+        let desc_key = (-1i64, desc_idx as i64);
+        let orig_key = origin_idx.map(|idx| (idx as i64, -1i64));
+        if let Some(key) = orig_key
+            && let Some(&idx) = self.type_restruct_idx.get(&key)
+        {
+            return idx;
+        }
+        if let Some(&idx) = self.type_restruct_idx.get(&desc_key) {
+            if let Some(key) = orig_key {
+                self.type_restruct_idx.insert(key, idx);
+            }
             return idx;
         }
         let idx = self.type_restruct_pos;
         self.type_restruct.push(desc_idx);
-        self.type_restruct_idx.insert(key, idx);
+        self.type_restruct_idx.insert(desc_key, idx);
+        if let Some(key) = orig_key {
+            self.type_restruct_idx.insert(key, idx);
+        }
         self.type_restruct_pos += 1;
         idx
     }
@@ -559,7 +569,7 @@ impl<'a> DexIndexMapper<'a> {
                     let handler = &mut catch_handler_list[i];
                     let h_size = handler[1] as i32;
                     let mut pos = 2;
-                    for _ in 0..h_size.abs() as usize {
+                    for _ in 0..h_size.unsigned_abs() as usize {
                         let old_type_idx = handler[pos];
                         let new_type_idx = self._append_origin_type(old_type_idx);
                         handler[pos] = new_type_idx;

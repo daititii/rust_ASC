@@ -41,19 +41,27 @@ fn _find_type_idx(buf: &[u8], target_bytes: &[u8]) -> Result<i32, String> {
     if string_ids_size == 0 || type_ids_size == 0 {
         return Ok(-1);
     }
-    if string_ids_off + string_ids_size * 4 > buf.len() {
+    let string_ids_end = string_ids_size
+        .checked_mul(4)
+        .and_then(|size| string_ids_off.checked_add(size))
+        .ok_or_else(|| "bad string_ids range".to_owned())?;
+    if string_ids_end > buf.len() {
         return Err("bad string_ids range".to_owned());
     }
-    if type_ids_off + type_ids_size * 4 > buf.len() {
+    let type_ids_end = type_ids_size
+        .checked_mul(4)
+        .and_then(|size| type_ids_off.checked_add(size))
+        .ok_or_else(|| "bad type_ids range".to_owned())?;
+    if type_ids_end > buf.len() {
         return Err("bad type_ids range".to_owned());
     }
 
-    let mut left = 0i32;
-    let mut right = type_ids_size as i32 - 1;
+    let mut left = 0usize;
+    let mut right = type_ids_size;
     // type_ids follows string-id order. DEX MUTF-8 bytes preserve UTF-16
-    // code-unit ordering, so compare encoded descriptors without decoding.
-    while left <= right {
-        let mid = ((left + right) >> 1) as usize;
+    // code-unit ordering for non-NUL strings, so compare encoded descriptors directly.
+    while left < right {
+        let mid = left + (right - left) / 2;
         let str_idx = _STRUCT_I::unpack_from(buf, type_ids_off + (mid << 2)) as usize;
         if str_idx >= string_ids_size {
             return Err("bad type_id->string_idx".to_owned());
@@ -66,8 +74,8 @@ fn _find_type_idx(buf: &[u8], target_bytes: &[u8]) -> Result<i32, String> {
         let cls_bytes = _read_string_data_bytes(buf, str_off)?;
         match cls_bytes.cmp(target_bytes) {
             std::cmp::Ordering::Equal => return Ok(mid as i32),
-            std::cmp::Ordering::Less => left = mid as i32 + 1,
-            std::cmp::Ordering::Greater => right = mid as i32 - 1,
+            std::cmp::Ordering::Less => left = mid + 1,
+            std::cmp::Ordering::Greater => right = mid,
         }
     }
 
@@ -82,7 +90,10 @@ fn _class_defs_contains_type_idx(buf: &[u8], type_idx: u32) -> Result<bool, Stri
         return Ok(false);
     }
 
-    let class_defs_end = class_defs_off + (class_defs_size << 5);
+    let class_defs_end = class_defs_size
+        .checked_mul(32)
+        .and_then(|size| class_defs_off.checked_add(size))
+        .ok_or_else(|| "bad class_defs range".to_owned())?;
     if class_defs_end > buf.len() {
         return Err("bad class_defs range".to_owned());
     }
@@ -137,6 +148,9 @@ pub(crate) fn class_defines_prefix_len(buf: &[u8], target: &[u8]) -> Result<usiz
         // Not a DEX prefix we can reason about; ask for everything.
         return Ok(buf.len().saturating_add(SLACK));
     }
+    if buf[..8] == *b"dex\n041\x00" {
+        return Ok(usize::MAX);
+    }
     let string_ids_size = _STRUCT_I::unpack_from(buf, 0x38) as usize;
     let string_ids_off = _STRUCT_I::unpack_from(buf, 0x3C) as usize;
     let type_ids_size = _STRUCT_I::unpack_from(buf, 0x40) as usize;
@@ -145,9 +159,9 @@ pub(crate) fn class_defines_prefix_len(buf: &[u8], target: &[u8]) -> Result<usiz
     let class_defs_off = _STRUCT_I::unpack_from(buf, 0x64) as usize;
 
     let tables_end = string_ids_off
-        .saturating_add(string_ids_size * 4)
-        .max(type_ids_off.saturating_add(type_ids_size * 4))
-        .max(class_defs_off.saturating_add(class_defs_size * 32));
+        .saturating_add(string_ids_size.saturating_mul(4))
+        .max(type_ids_off.saturating_add(type_ids_size.saturating_mul(4)))
+        .max(class_defs_off.saturating_add(class_defs_size.saturating_mul(32)));
     if buf.len() < tables_end {
         return Ok(tables_end);
     }
@@ -181,6 +195,9 @@ pub(crate) fn class_names_prefix_len(buf: &[u8]) -> Result<usize, String> {
     if buf[..3] != *b"dex" {
         return Err("invalid DEX header".to_owned());
     }
+    if buf[..8] == *b"dex\n041\x00" {
+        return Ok(usize::MAX);
+    }
     let string_ids_size = _STRUCT_I::unpack_from(buf, 0x38) as usize;
     let string_ids_off = _STRUCT_I::unpack_from(buf, 0x3C) as usize;
     let type_ids_size = _STRUCT_I::unpack_from(buf, 0x40) as usize;
@@ -208,12 +225,15 @@ pub(crate) fn class_names_prefix_len(buf: &[u8]) -> Result<usize, String> {
         }
     }
 
-    let Some(id_end) = class_defs_off.checked_add(class_defs_size * 32) else {
+    let Some(id_end) = class_defs_size
+        .checked_mul(32)
+        .and_then(|size| class_defs_off.checked_add(size))
+    else {
         return Ok(buf.len());
     };
     let tables_end = id_end
-        .max(string_ids_off.saturating_add(string_ids_size * 4))
-        .max(type_ids_off.saturating_add(type_ids_size * 4));
+        .max(string_ids_off.saturating_add(string_ids_size.saturating_mul(4)))
+        .max(type_ids_off.saturating_add(type_ids_size.saturating_mul(4)));
     if buf.len() < tables_end {
         return Ok(tables_end);
     }

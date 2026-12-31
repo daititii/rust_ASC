@@ -75,8 +75,7 @@ impl DexManager {
         self.dex = Some(dex);
 
         if self.debug {
-            let t_end = Instant::now();
-            println!("[DEBUG] DexManager load_dex Time: {:.2} us", t_start.unwrap().elapsed().as_secs_f64() * 1000000.0);
+            eprintln!("[DEBUG] DexManager load_dex Time: {:.2} us", t_start.unwrap().elapsed().as_secs_f64() * 1000000.0);
         }
     }
 
@@ -160,12 +159,12 @@ impl DexManager {
         let t_build_end = Instant::now();
 
         if self.debug {
-            println!("[DEBUG] Setup Time: {:.2} us", (t_setup_end - t_start).as_secs_f64() * 1000000.0);
-            println!("[DEBUG] Interpreter Time: {:.2} us", (t_interp_end - t_interp_start).as_secs_f64() * 1000000.0);
-            println!("[DEBUG] Hollower Time: {:.2} us", (t_hollow_end - t_interp_end).as_secs_f64() * 1000000.0);
-            println!("[DEBUG] Remapper Time: {:.2} us", (t_remap_end - t_hollow_end).as_secs_f64() * 1000000.0);
-            println!("[DEBUG] Builder Time: {:.2} us", (t_build_end - t_remap_end).as_secs_f64() * 1000000.0);
-            println!("[DEBUG] Total Extraction Time: {:.2} us", (t_build_end - t_start).as_secs_f64() * 1000000.0);
+            eprintln!("[DEBUG] Setup Time: {:.2} us", (t_setup_end - t_start).as_secs_f64() * 1000000.0);
+            eprintln!("[DEBUG] Interpreter Time: {:.2} us", (t_interp_end - t_interp_start).as_secs_f64() * 1000000.0);
+            eprintln!("[DEBUG] Hollower Time: {:.2} us", (t_hollow_end - t_interp_end).as_secs_f64() * 1000000.0);
+            eprintln!("[DEBUG] Remapper Time: {:.2} us", (t_remap_end - t_hollow_end).as_secs_f64() * 1000000.0);
+            eprintln!("[DEBUG] Builder Time: {:.2} us", (t_build_end - t_remap_end).as_secs_f64() * 1000000.0);
+            eprintln!("[DEBUG] Total Extraction Time: {:.2} us", (t_build_end - t_start).as_secs_f64() * 1000000.0);
         }
 
         new_dex_bytes

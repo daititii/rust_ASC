@@ -5,6 +5,7 @@ mod server;
 use rmcp::ServiceExt;
 
 pub fn run() -> Result<(), String> {
+    crate::asc_client::apk_handler::enable_apk_cache();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()

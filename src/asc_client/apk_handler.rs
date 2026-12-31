@@ -17,7 +17,15 @@ struct CachedApk {
 }
 
 static APK_CACHE: OnceLock<Mutex<VecDeque<CachedApk>>> = OnceLock::new();
+static APK_CACHE_ENABLED: AtomicBool = AtomicBool::new(false);
 const MAX_CACHED_APKS: usize = 8;
+
+/// Enable the process-wide mmap LRU cache (used by the long-lived MCP server).
+/// Disabled by default so short-lived CLI calls and tests do not keep files
+/// mapped on Windows after returning.
+pub fn enable_apk_cache() {
+    APK_CACHE_ENABLED.store(true, Ordering::Relaxed);
+}
 
 use cesu8::to_java_cesu8;
 use memmap2::{Mmap, MmapOptions};
@@ -32,8 +40,26 @@ use crate::asc_client::apk::loader::{
     _parse_cd_dex_entries_checked as _parse_entries_checked, DexEntry,
 };
 use crate::asc_client::dex_container::{
-    dex041_logical_offsets, into_logical_dex_buffers, iter_logical_dex_buffers,
+    into_logical_dex_buffers, is_dex041_container, iter_logical_dex_buffers,
 };
+
+fn normalize_class_descriptor(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Class name cannot be empty".to_owned());
+    }
+    if name.starts_with('L') && name.ends_with(';') && name.contains('/') {
+        return Ok(name.to_owned());
+    }
+    let mut normalized = name.replace('.', "/");
+    if !normalized.starts_with('L') {
+        normalized.insert(0, 'L');
+    }
+    if !normalized.ends_with(';') {
+        normalized.push(';');
+    }
+    Ok(normalized)
+}
 use crate::asc_core::findrefs::findrefs_manager::FindRefInput;
 use crate::asc_core::findrefs::scan::method_id_scan::render_dex_methods;
 
@@ -96,6 +122,8 @@ fn _inflate_and_hit(
     let t0 = Instant::now();
     // Membership only needs the DEX id tables plus one descriptor string, so
     // most rejected entries decompress a small prefix instead of the whole file.
+    // DEX 041 containers may hold multiple logical DEX files past the prefix,
+    // so never reject them based on a truncated prefix.
     let prefix_need = |data: &[u8]| class_defines_prefix_len(data, target_bytes);
     if _inflate_dex_prefix_into(mm, entry, scratch, decompressor, prefix_need).is_err() {
         return (false, None, None);
@@ -103,12 +131,15 @@ fn _inflate_and_hit(
     if stop_event.is_some_and(|stop_event| stop_event.load(Ordering::SeqCst)) {
         return (false, None, None);
     }
-    if !matches!(iter_logical_dex_buffers(name, scratch).first(), Some((_, dex_buf)) if _defines_class(dex_buf, target_bytes).unwrap_or(false))
-    {
+    if is_dex041_container(scratch) {
+        if scratch.len() < entry.uncomp_size as usize
+            && _inflate_dex_into_with(mm, entry, scratch, decompressor).is_err()
+        {
+            return (false, None, None);
+        }
+    } else if !_defines_class(scratch, target_bytes).unwrap_or(false) {
         return (false, None, None);
-    }
-    // Confirmed: inflate this entry in full, then locate the class inside it.
-    if _inflate_dex_into_with(mm, entry, scratch, decompressor).is_err() {
+    } else if _inflate_dex_into_with(mm, entry, scratch, decompressor).is_err() {
         return (false, None, None);
     }
     let t1 = Instant::now();
@@ -169,20 +200,23 @@ impl ApkHandler {
     }
 
     fn _open_apk_cached(&self) -> Result<(Arc<Mmap>, Arc<Vec<DexEntry>>), String> {
+        let use_cache = APK_CACHE_ENABLED.load(Ordering::Relaxed);
         let meta = std::fs::metadata(&self.apk_path)
             .map_err(|error| format!("cannot open APK: {error}"))?;
         let len = meta.len();
         let mtime = meta.modified().ok();
-        let cache_lock = APK_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-        if let Ok(mut cache) = cache_lock.lock()
-            && let Some(pos) = cache.iter().position(|item| {
-                item.path == self.apk_path && item.len == len && item.mtime == mtime
-            })
-        {
-            let found = cache.remove(pos).unwrap();
-            let res = (Arc::clone(&found.mmap), Arc::clone(&found.entries));
-            cache.push_front(found);
-            return Ok(res);
+        if use_cache {
+            let cache_lock = APK_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+            if let Ok(mut cache) = cache_lock.lock()
+                && let Some(pos) = cache.iter().position(|item| {
+                    item.path == self.apk_path && item.len == len && item.mtime == mtime
+                })
+            {
+                let found = cache.remove(pos).unwrap();
+                let res = (Arc::clone(&found.mmap), Arc::clone(&found.entries));
+                cache.push_front(found);
+                return Ok(res);
+            }
         }
 
         let fp = File::open(&self.apk_path).map_err(|error| format!("cannot open APK: {error}"))?;
@@ -192,17 +226,20 @@ impl ApkHandler {
                 .map_err(|error| format!("cannot memory-map APK: {error}"))?
         });
         let entries = Arc::new(_parse_entries_checked(&mmap)?);
-        if let Ok(mut cache) = cache_lock.lock() {
-            if cache.len() >= MAX_CACHED_APKS {
-                cache.pop_back();
+        if use_cache {
+            let cache_lock = APK_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+            if let Ok(mut cache) = cache_lock.lock() {
+                if cache.len() >= MAX_CACHED_APKS {
+                    cache.pop_back();
+                }
+                cache.push_front(CachedApk {
+                    path: self.apk_path.clone(),
+                    len,
+                    mtime,
+                    mmap: Arc::clone(&mmap),
+                    entries: Arc::clone(&entries),
+                });
             }
-            cache.push_front(CachedApk {
-                path: self.apk_path.clone(),
-                len,
-                mtime,
-                mmap: Arc::clone(&mmap),
-                entries: Arc::clone(&entries),
-            });
         }
         Ok((mmap, entries))
     }
@@ -212,6 +249,9 @@ impl ApkHandler {
     }
 
     pub fn try_get_class_dex(&self, dalvik_class: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        if self.max_workers == 0 {
+            return Err("Worker count must be greater than zero".to_owned());
+        }
         // DEX string_data_item uses MUTF-8. Non-BMP descriptors therefore need
         // CESU-8 bytes to preserve the table's UTF-16 code-unit ordering.
         let target_bytes =
@@ -237,7 +277,7 @@ impl ApkHandler {
             return Ok(None);
         }
 
-        let (hit_name, hit_data) = if entries.len() == 1 && self.max_workers > 0 {
+        let (hit_name, hit_data) = if entries.len() == 1 {
             // A thread pool cannot parallelize one item. Skipping it also lets
             // Deflate use the faster non-cancellable one-shot path.
             let mut scratch = Vec::new();
@@ -318,9 +358,11 @@ impl ApkHandler {
                 }));
             }
             for handle in handles {
-                let _ = handle.join();
+                handle
+                    .join()
+                    .map_err(|_| "getclass worker panicked".to_owned())?;
             }
-            let result = result.lock().unwrap().take();
+            let result = result.lock().unwrap_or_else(|e| e.into_inner()).take();
             match result {
                 Some((hit_name, hit_data)) => (Some(hit_name), Some(hit_data)),
                 None => (None, None),
@@ -411,19 +453,7 @@ impl ApkHandler {
         class: Option<&str>,
         filter: Option<&str>,
     ) -> Result<Vec<Vec<u8>>, String> {
-        let class = class
-            .map(str::trim)
-            .map(|name| {
-                if name.is_empty() {
-                    return Err("Class name cannot be empty".to_owned());
-                }
-                Ok(if name.starts_with('L') && name.ends_with(';') {
-                    name.to_owned()
-                } else {
-                    format!("L{};", name.replace('.', "/"))
-                })
-            })
-            .transpose()?;
+        let class = class.map(normalize_class_descriptor).transpose()?;
         let filter = filter.map(str::to_lowercase);
         self._list_dex_items("method", |buf| {
             let (text, count) = render_dex_methods(buf, class.as_deref(), filter.as_deref())?;
@@ -460,7 +490,7 @@ impl ApkHandler {
         }
 
         let workers = entries.len().min(self.max_workers);
-        let mut total_count;
+        let total_count;
 
         // Bounded reorder pipeline: workers inflate and render out of order,
         // the consumer emits in central-directory order and the producer side
@@ -499,21 +529,19 @@ impl ApkHandler {
                         let result = inflate(&mut inflate_buf).and_then(|()| {
                             let mut items = Vec::new();
                             let mut count = 0;
-                            let mut offsets = dex041_logical_offsets(&inflate_buf);
-                            if offsets.len() <= 1 {
-                                let (dex_items, dex_count) = list(&inflate_buf)?;
-                                items.extend(dex_items);
-                                count += dex_count;
-                            } else {
+                            if is_dex041_container(&inflate_buf) {
                                 // DEX 041 containers need every logical DEX in
                                 // full; the prefix path cannot be used for them.
-                                offsets.clear();
-                                _inflate_dex_into_with(
-                                    &mm,
-                                    entry,
-                                    &mut inflate_buf,
-                                    &mut decompressor,
-                                )?;
+                                if need.is_some()
+                                    && inflate_buf.len() < entry.uncomp_size as usize
+                                {
+                                    _inflate_dex_into_with(
+                                        &mm,
+                                        entry,
+                                        &mut inflate_buf,
+                                        &mut decompressor,
+                                    )?;
+                                }
                                 for (_, dex_buf) in
                                     iter_logical_dex_buffers(&entry.name, &inflate_buf)
                                 {
@@ -521,6 +549,10 @@ impl ApkHandler {
                                     items.extend(dex_items);
                                     count += dex_count;
                                 }
+                            } else {
+                                let (dex_items, dex_count) = list(&inflate_buf)?;
+                                items.extend(dex_items);
+                                count += dex_count;
                             }
                             Ok((items, count))
                         });
@@ -656,19 +688,7 @@ impl ApkHandler {
     where
         E: FnMut(&[u8]) -> Result<(), String>,
     {
-        let class = class
-            .map(str::trim)
-            .map(|name| {
-                if name.is_empty() {
-                    return Err("Class name cannot be empty".to_owned());
-                }
-                Ok(if name.starts_with('L') && name.ends_with(';') {
-                    name.to_owned()
-                } else {
-                    format!("L{};", name.replace('.', "/"))
-                })
-            })
-            .transpose()?;
+        let class = class.map(normalize_class_descriptor).transpose()?;
         let filter = filter.map(str::to_lowercase);
         self._stream_dex_items(
             "method",
@@ -813,7 +833,10 @@ impl ApkHandler {
         entries.sort_by_key(|entry| {
             std::cmp::Reverse(entry.comp_size as u64 + entry.uncomp_size as u64 * 2 / 3)
         });
-        if entries.is_empty() || self.max_workers == 0 {
+        if self.max_workers == 0 {
+            return Err("Worker count must be greater than zero".to_owned());
+        }
+        if entries.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -829,14 +852,14 @@ impl ApkHandler {
             let work_queue = Arc::clone(&work_queue);
             let find_type = find_type.to_owned();
             let find = Arc::clone(&find);
-            handles.push(thread::spawn(move || {
+            handles.push(thread::spawn(move || -> Result<Vec<_>, String> {
                 let mut results = Vec::new();
                 // One warm decompression buffer per worker, reused per entry.
                 let mut inflate_buf = Vec::new();
                 let mut decompressor = libdeflater::Decompressor::new();
                 loop {
                     let index = {
-                        let mut next = work_queue.lock().unwrap();
+                        let mut next = work_queue.lock().unwrap_or_else(|e| e.into_inner());
                         if *next >= entries.len() {
                             break;
                         }
@@ -844,7 +867,7 @@ impl ApkHandler {
                         *next += 1;
                         index
                     };
-                    if let Ok(result) =
+                    let result =
                         crate::asc_client::apk::worker::_findrefs_worker_records_from_buf_into(
                             &apk_buf,
                             &entries[index],
@@ -854,21 +877,20 @@ impl ApkHandler {
                             display,
                             &mut inflate_buf,
                             &mut decompressor,
-                        )
-                    {
-                        results.push(result);
-                    }
+                        )?;
+                    results.push(result);
                 }
-                results
+                Ok(results)
             }));
         }
 
         let mut final_results = Vec::new();
+        let mut first_err: Option<String> = None;
         let mut inflate_buf = Vec::new();
         let mut decompressor = libdeflater::Decompressor::new();
         loop {
             let index = {
-                let mut next = work_queue.lock().unwrap();
+                let mut next = work_queue.lock().unwrap_or_else(|e| e.into_inner());
                 if *next >= entries.len() {
                     break;
                 }
@@ -876,25 +898,42 @@ impl ApkHandler {
                 *next += 1;
                 index
             };
-            if let Ok(result) =
-                crate::asc_client::apk::worker::_findrefs_worker_records_from_buf_into(
-                    &apk_buf,
-                    &entries[index],
-                    find_type,
-                    &find,
-                    true,
-                    display,
-                    &mut inflate_buf,
-                    &mut decompressor,
-                )
-            {
-                final_results.push(result);
+            match crate::asc_client::apk::worker::_findrefs_worker_records_from_buf_into(
+                &apk_buf,
+                &entries[index],
+                find_type,
+                &find,
+                true,
+                display,
+                &mut inflate_buf,
+                &mut decompressor,
+            ) {
+                Ok(result) => final_results.push(result),
+                Err(err) => {
+                    first_err = Some(err);
+                    let mut next = work_queue.lock().unwrap_or_else(|e| e.into_inner());
+                    *next = entries.len();
+                    break;
+                }
             }
         }
         for handle in handles {
-            if let Ok(mut results) = handle.join() {
-                final_results.append(&mut results);
+            match handle.join() {
+                Ok(Ok(mut results)) => final_results.append(&mut results),
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some("findrefs worker panicked".to_owned());
+                    }
+                }
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         // Findrefs is intentionally streamed in completion order in Python.
@@ -960,7 +999,10 @@ impl ApkHandler {
 
         let mut scratch = Vec::new();
         let mut decompressor = libdeflater::Decompressor::new();
-        let worker_count = self.max_workers.max(1);
+        if self.max_workers == 0 {
+            return Err("Worker count must be greater than zero".to_owned());
+        }
+        let worker_count = self.max_workers;
 
         for entry in &entries {
             if remaining.is_empty() {
@@ -977,18 +1019,19 @@ impl ApkHandler {
             {
                 continue;
             }
-            let offsets = dex041_logical_offsets(&scratch);
-            let has_match = if offsets.len() <= 1 {
+            let has_match = if is_dex041_container(&scratch) {
+                true
+            } else {
                 list_dex_classes(&scratch, None, None)
                     .map(|names| names.iter().any(|n| remaining.contains(n.as_str())))
                     .unwrap_or(false)
-            } else {
-                true
             };
             if !has_match {
                 continue;
             }
-            if _inflate_dex_into_with(&mm, entry, &mut scratch, &mut decompressor).is_err() {
+            if scratch.len() < entry.uncomp_size as usize
+                && _inflate_dex_into_with(&mm, entry, &mut scratch, &mut decompressor).is_err()
+            {
                 continue;
             }
             for (dex_name, dex_buf) in
@@ -1062,11 +1105,15 @@ impl ApkHandler {
                                     .collect()
                             }));
                         }
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect()
-                    });
+                        let mut results = Vec::with_capacity(handles.len());
+                        for h in handles {
+                            results.push(
+                                h.join()
+                                    .map_err(|_| "batch getclass worker panicked".to_owned())?,
+                            );
+                        }
+                        Ok::<Vec<Vec<BatchClassEntry>>, String>(results)
+                    })?;
                     for group in chunk_results {
                         for (cls, src, refs) in group {
                             decompiled_map.insert(cls, (dex_name.clone(), src, refs));

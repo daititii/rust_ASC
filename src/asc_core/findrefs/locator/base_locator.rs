@@ -10,8 +10,8 @@ pub fn _debug_log(class_name: &str, stage: &str, t_start: Option<Instant>, count
     let t_end = Instant::now();
     let elapsed_us = (t_end - t_start.unwrap()).as_secs_f64() * 1_000_000.0;
     match count {
-        Some(c) => println!("[DEBUG] {}.{} Time: {:.2} us Count: {}", class_name, stage, elapsed_us, c),
-        None => println!("[DEBUG] {}.{} Time: {:.2} us", class_name, stage, elapsed_us),
+        Some(c) => eprintln!("[DEBUG] {}.{} Time: {:.2} us Count: {}", class_name, stage, elapsed_us, c),
+        None => eprintln!("[DEBUG] {}.{} Time: {:.2} us", class_name, stage, elapsed_us),
     }
 }
 
@@ -41,8 +41,8 @@ impl<'a> BaseLocator<'a> {
         let t_end = Instant::now();
         let elapsed_us = (t_end - t_start.unwrap()).as_secs_f64() * 1_000_000.0;
         match count {
-            Some(c) => println!("[DEBUG] BaseLocator.{} Time: {:.2} us Count: {}", stage, elapsed_us, c),
-            None => println!("[DEBUG] BaseLocator.{} Time: {:.2} us", stage, elapsed_us),
+            Some(c) => eprintln!("[DEBUG] BaseLocator.{} Time: {:.2} us Count: {}", stage, elapsed_us, c),
+            None => eprintln!("[DEBUG] BaseLocator.{} Time: {:.2} us", stage, elapsed_us),
         }
     }
 }

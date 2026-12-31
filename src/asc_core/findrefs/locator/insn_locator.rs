@@ -20,6 +20,12 @@ pub fn insn_verify(buf: &[u8], start: usize, end: usize) -> bool {
             return false;
         }
         let opcode_byte = buf[pos];
+        // Payload headers (0x0100 packed-switch, 0x0200 sparse-switch,
+        // 0x0300 fill-array-data) share primary byte 0x00 with nop; only
+        // 0x0000 is an actual nop instruction.
+        if opcode_byte == 0x00 && buf.get(pos + 1).is_some_and(|&hi| hi != 0x00) {
+            return false;
+        }
         match opcodes.get(&opcode_byte) {
             Some(op) => {
                 let insn_len = (op.oplen as usize) * 2;
@@ -109,11 +115,32 @@ impl<'a> InsnLocator<'a> {
             // code off == 0 means no method body, we dont need to locate it, ignore
             return;
         }
-        let insn_size = _STRUCT_I::unpack_from(data, pos as usize + 12);
-        let insn_off = pos + 16;
+        let pos_usize = pos as usize;
+        if pos_usize.checked_add(16).is_none_or(|end| end > data.len()) {
+            return;
+        }
+        if (midx as usize) >= self.method_bounds.len() {
+            return;
+        }
+        let insn_size = _STRUCT_I::unpack_from(data, pos_usize + 12);
+        if insn_size == 0 {
+            return;
+        }
+        let Some(insn_off) = pos.checked_add(16) else {
+            return;
+        };
+        let Some(insn_end) = insn_size
+            .checked_mul(2)
+            .and_then(|bytes| insn_off.checked_add(bytes))
+        else {
+            return;
+        };
+        if (insn_end as usize) > data.len() {
+            return;
+        }
         // need to declare why do this... checkout the diagram in file head
         let insn_bucket_start = insn_off >> 4;
-        let insn_bucket_end = (insn_off + insn_size * 2 - 1) >> 4;
+        let insn_bucket_end = (insn_end - 1) >> 4;
 
         self.method_bounds[midx as usize] = insn_off;
         self.max_midx = self.max_midx.max(midx as usize);
@@ -198,6 +225,9 @@ impl<'a> InsnLocator<'a> {
             buf[mapoff + 11],
         ]);
         for _ in 0..class_data_size {
+            if class_data_off as usize >= buf.len() {
+                break;
+            }
             class_data_off = self._class_data_parse(buf, class_data_off);
         }
     }
@@ -210,9 +240,12 @@ impl<'a> InsnLocator<'a> {
         let mut class_def_off = class_def_off as usize;
         let buf = self.base.buf;
         for _ in 0..class_def_size {
+            if class_def_off + 28 > buf.len() {
+                break;
+            }
             let class_data_off = _STRUCT_I::unpack_from(buf, class_def_off + 24);
             class_def_off += 0x20;
-            if class_data_off == 0 {
+            if class_data_off == 0 || class_data_off as usize >= buf.len() {
                 continue;
             }
             self._class_data_parse(buf, class_data_off);
@@ -242,8 +275,16 @@ impl<'a> InsnLocator<'a> {
                 .map(|(_, end, _)| *end)
                 .max()
                 .unwrap();
+            let bucket_span = (max_bucket - min_bucket) as usize + 1;
+            let max_reasonable_buckets = (self.base.buf.len() >> 4).saturating_add(16);
+            if bucket_span > max_reasonable_buckets {
+                self.insn_maps_build.clear();
+                self.parsed = true;
+                self._debug_log("parse", t_start, Some(0));
+                return;
+            }
             self.insn_bucket_base = min_bucket;
-            self.insn_maps = vec![_EMPTY_BUCKET; (max_bucket - min_bucket + 1) as usize];
+            self.insn_maps = vec![_EMPTY_BUCKET; bucket_span];
 
             for &(start, end, midx) in &self.insn_maps_build {
                 let start_index = (start - min_bucket) as usize;

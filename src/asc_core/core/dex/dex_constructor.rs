@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Instant;
 
-use crate::asc_core::utils::leb128::read_uleb128_fast;
-use crate::asc_core::utils::leb128::read_sleb128;
-use crate::asc_core::utils::leb128::read_uleb128_len;
+use crate::asc_core::utils::leb128::{
+    try_read_sleb128, try_read_uleb128, try_read_uleb128_len,
+};
 use crate::asc_core::utils::dex_parser::parse_encoded_array;
 use crate::asc_core::utils::dex_parser::parse_debug_info;
 use crate::asc_core::utils::dex_parser::parse_annotation_item;
@@ -89,10 +89,10 @@ impl<'a> DexHollower<'a> {
             let t_start = t_start.unwrap();
             let t_get_class = t_get_class.unwrap();
             let t_index = t_index.unwrap();
-            println!("[DexHollower Init Profiler]");
-            println!("  get_class: {:.2} us", (t_get_class - t_start).as_secs_f64() * 1000000.0);
-            println!("  clz_index: {:.2} us", (t_index - t_get_class).as_secs_f64() * 1000000.0);
-            println!("  rest:      {:.2} us", (t_end - t_index).as_secs_f64() * 1000000.0);
+            eprintln!("[DexHollower Init Profiler]");
+            eprintln!("  get_class: {:.2} us", (t_get_class - t_start).as_secs_f64() * 1000000.0);
+            eprintln!("  clz_index: {:.2} us", (t_index - t_get_class).as_secs_f64() * 1000000.0);
+            eprintln!("  rest:      {:.2} us", (t_end - t_index).as_secs_f64() * 1000000.0);
         }
 
         DexHollower {
@@ -127,108 +127,121 @@ impl<'a> DexHollower<'a> {
         if ifs_off == 0 {
             return 0;
         }
-        // ifs size
-        let ifs_size = u32::from_le_bytes([self._raw_cache[ifs_off], self._raw_cache[ifs_off+1], self._raw_cache[ifs_off+2], self._raw_cache[ifs_off+3]]);
+        let Some(size_bytes) = self._raw_cache.get(ifs_off..ifs_off.saturating_add(4)) else {
+            return 0;
+        };
+        let ifs_size = u32::from_le_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]);
+        let Some(end) = (ifs_size as usize)
+            .checked_mul(2)
+            .and_then(|bytes| ifs_off.checked_add(4)?.checked_add(bytes))
+        else {
+            return 0;
+        };
+        let Some(ifs_bytes) = self._raw_cache.get(ifs_off + 4..end) else {
+            return 0;
+        };
         self.ifs_list_hlw_types.push(ifs_size);
-
-        let ifs_bytes = &self._raw_cache[ifs_off + 4..ifs_off + 4 + ifs_size as usize * 2];
-        // Read u16 values
         for i in 0..ifs_size as usize {
-            let val = u16::from_le_bytes([ifs_bytes[i*2], ifs_bytes[i*2+1]]) as u32;
+            let val = u16::from_le_bytes([ifs_bytes[i * 2], ifs_bytes[i * 2 + 1]]) as u32;
             self.ifs_list_hlw_types.push(val);
         }
         ifs_size
     }
 
+    fn _hollow_method_code(&mut self, method_idx: u32, val: u64) {
+        if val == 0 {
+            return;
+        }
+        let data = self._raw_cache;
+        let Ok(raw_off) = usize::try_from(val) else {
+            return;
+        };
+        let Some(aligned_val) = raw_off.checked_add(3).map(|v| v & !3) else {
+            return;
+        };
+        let Some(head_slice) = aligned_val
+            .checked_add(16)
+            .and_then(|end| data.get(aligned_val..end))
+        else {
+            return;
+        };
+        let code_item_head = head_slice.to_vec();
+        let debug_val = u32::from_le_bytes([
+            code_item_head[8],
+            code_item_head[9],
+            code_item_head[10],
+            code_item_head[11],
+        ]);
+        let tries_size = u16::from_le_bytes([code_item_head[6], code_item_head[7]]) as u32;
+        let (try_item_bytes, encoded_catch_handler_list) = if tries_size != 0 {
+            let insns_size = u32::from_le_bytes([
+                code_item_head[12],
+                code_item_head[13],
+                code_item_head[14],
+                code_item_head[15],
+            ]);
+            let try_range = (insns_size as usize)
+                .checked_mul(2)
+                .and_then(|bytes| aligned_val.checked_add(16)?.checked_add(bytes))
+                .and_then(|insns_end| insns_end.checked_add(3).map(|v| v & !3))
+                .and_then(|try_off| {
+                    let try_bytes = (tries_size as usize).checked_mul(8)?;
+                    let try_off_end = try_off.checked_add(try_bytes)?;
+                    Some((try_off, try_off_end))
+                });
+            let Some((try_off, try_off_end)) = try_range else {
+                return;
+            };
+            let Some(slice) = data.get(try_off..try_off_end) else {
+                return;
+            };
+            let encoded_catch_handler_list = self._hollow_encoded_catch_handler_list(data, try_off_end);
+            (Some(slice.to_vec()), Some(encoded_catch_handler_list))
+        } else {
+            (None, None)
+        };
+        self.code_item_hlws
+            .insert(method_idx, (code_item_head, try_item_bytes, tries_size));
+        self.code_item_metadata_hlws
+            .insert(method_idx, (debug_val, encoded_catch_handler_list));
+    }
+
     // LLM write too much hollow redundant logic, I rewrited it 20260730
     fn _hollow_class_data_item_bytes(&mut self, off: usize) -> u32 {
-        if off == 0 { return 0; }
+        if off == 0 {
+            return 0;
+        }
         let data = self._raw_cache;
         let mut p = off;
 
-        // Header
-        let (s_f_cnt, c) = read_uleb128_fast(data, p); p += c;
-        let (i_f_cnt, c) = read_uleb128_fast(data, p); p += c;
-        let (d_m_cnt, c) = read_uleb128_fast(data, p); p += c;
-        let (v_m_cnt, c) = read_uleb128_fast(data, p); p += c;
+        let Some((s_f_cnt, c)) = try_read_uleb128(data, p) else { return 0; }; p += c;
+        let Some((i_f_cnt, c)) = try_read_uleb128(data, p) else { return 0; }; p += c;
+        let Some((d_m_cnt, c)) = try_read_uleb128(data, p) else { return 0; }; p += c;
+        let Some((v_m_cnt, c)) = try_read_uleb128(data, p) else { return 0; }; p += c;
 
         // Skip Fields
-        for _ in 0..(s_f_cnt + i_f_cnt) as usize {
-            p += read_uleb128_len(data, p);
-            p += read_uleb128_len(data, p);
+        for _ in 0..s_f_cnt.saturating_add(i_f_cnt) {
+            let Some(c) = try_read_uleb128_len(data, p) else { return 0; };
+            p += c;
+            let Some(c) = try_read_uleb128_len(data, p) else { return 0; };
+            p += c;
         }
 
-        // Direct Methods
-        let mut last_idx: u32 = 0;
-        for _ in 0..d_m_cnt as usize {
-            let (diff, c) = read_uleb128_fast(data, p);
-            last_idx += diff as u32;
-            p += c;
-            p += read_uleb128_len(data, p); // skip acc
-
-            // code_off
-            let (val, c) = read_uleb128_fast(data, p);
-            p += c;
-
-            if val > 0 {
-                // Let's align code_off to 4 bytes because Dalvik requires code_item to be 4-byte aligned
-                // 20260429 LLM add it, I am not familiar with alignment details...
-                // 20260607 leave the code here, document requires 4 bytes alignment
-                // https://source.android.com/docs/core/runtime/dex-format?hl=zh-cn#type-id-item
-                let aligned_val = ((val as u32 + 3) & !3) as usize;
-                let code_item_head = data[aligned_val..aligned_val + 16].to_vec();
-                // 20260827 bugfix for misuse of 2 bytes unpacker, debug_info_off should be 4 bytes..
-                let debug_val = u32::from_le_bytes([code_item_head[8], code_item_head[9], code_item_head[10], code_item_head[11]]);
-                let tries_size = u16::from_le_bytes([code_item_head[6], code_item_head[7]]) as u32;
-                let (try_item_bytes, encoded_catch_handler_list) = if tries_size != 0 { // try catch bugfix 20260730
-                    let insns_size = u16::from_le_bytes([code_item_head[12], code_item_head[13]]) as u32;
-                    let insns_end = aligned_val + 16 + insns_size as usize * 2;
-                    let try_off = (insns_end + 3) & !3; // 4 bytes aligned
-                    let try_off_end = try_off + tries_size as usize * 8;
-                    let try_item_bytes = data[try_off..try_off_end].to_vec();
-                    let encoded_catch_handler_list = self._hollow_encoded_catch_handler_list(data, try_off_end);
-                    (Some(try_item_bytes), Some(encoded_catch_handler_list))
-                } else {
-                    (None, None)
-                };
-                self.code_item_hlws.insert(last_idx, (code_item_head, try_item_bytes, tries_size));
-                self.code_item_metadata_hlws.insert(last_idx, (debug_val, encoded_catch_handler_list));
+        // Direct Methods and Virtual Methods
+        for method_cnt in [d_m_cnt, v_m_cnt] {
+            let mut last_idx: u32 = 0;
+            for _ in 0..method_cnt {
+                let Some((diff, c)) = try_read_uleb128(data, p) else { return 0; };
+                let Some(next_idx) = last_idx.checked_add(diff as u32) else { return 0; };
+                last_idx = next_idx;
+                p += c;
+                let Some(c) = try_read_uleb128_len(data, p) else { return 0; }; // skip acc
+                p += c;
+                let Some((val, c)) = try_read_uleb128(data, p) else { return 0; };
+                p += c;
+                self._hollow_method_code(last_idx, val);
             }
         }
-
-        // Virtual Methods
-        last_idx = 0;
-        for _ in 0..v_m_cnt as usize {
-            let (diff, c) = read_uleb128_fast(data, p);
-            last_idx += diff as u32;
-            p += c;
-            p += read_uleb128_len(data, p); // skip acc
-
-            // code_off
-            let (val, c) = read_uleb128_fast(data, p);
-            p += c;
-
-            if val > 0 {
-                let aligned_val = ((val as u32 + 3) & !3) as usize;
-                let code_item_head = data[aligned_val..aligned_val + 16].to_vec();
-                let debug_val = u32::from_le_bytes([code_item_head[8], code_item_head[9], code_item_head[10], code_item_head[11]]);
-                let tries_size = u16::from_le_bytes([code_item_head[6], code_item_head[7]]) as u32;
-                let (try_item_bytes, encoded_catch_handler_list) = if tries_size != 0 {
-                    let insns_size = u16::from_le_bytes([code_item_head[12], code_item_head[13]]) as u32;
-                    let insns_end = aligned_val + 16 + insns_size as usize * 2;
-                    let try_off = (insns_end + 3) & !3;
-                    let try_off_end = try_off + tries_size as usize * 8;
-                    let try_item_bytes = data[try_off..try_off_end].to_vec();
-                    let encoded_catch_handler_list = self._hollow_encoded_catch_handler_list(data, try_off_end);
-                    (Some(try_item_bytes), Some(encoded_catch_handler_list))
-                } else {
-                    (None, None)
-                };
-                self.code_item_hlws.insert(last_idx, (code_item_head, try_item_bytes, tries_size));
-                self.code_item_metadata_hlws.insert(last_idx, (debug_val, encoded_catch_handler_list));
-            }
-        }
-        // self.clz_data_item_bytes = data[off : p];
         0
     }
 
@@ -237,26 +250,42 @@ impl<'a> DexHollower<'a> {
     fn _hollow_encoded_catch_handler_list(&self, data: &[u8], off: usize) -> Vec<Vec<u32>> {
         // encoded_catch_handler_list struct [handler_off, size, encoded_catch_handler]
         let base_off = off;
-        let (size, mut c) = read_uleb128_fast(data, off);
+        let Some((size, c)) = try_read_uleb128(data, off) else {
+            return vec![vec![0]];
+        };
         let mut encoded_catch_handler_list: Vec<Vec<u32>> = Vec::new();
         encoded_catch_handler_list.push(vec![size as u32]);
         let mut off = off + c;
         for _ in 0..size {
             let mut encoded_catch_handler = Vec::new();
             encoded_catch_handler.push((off - base_off) as u32);
-            let (h_size, c) = read_sleb128(data, off);
+            let Some((h_size, c)) = try_read_sleb128(data, off) else {
+                break;
+            };
             encoded_catch_handler.push(h_size as u32);
             off += c;
+            let mut ok = true;
             for _ in 0..h_size.unsigned_abs() {
-                let (type_idx, c) = read_uleb128_fast(data, off);
+                let Some((type_idx, c)) = try_read_uleb128(data, off) else {
+                    ok = false;
+                    break;
+                };
                 encoded_catch_handler.push(type_idx as u32);
                 off += c;
-                let (addr, c) = read_uleb128_fast(data, off);
+                let Some((addr, c)) = try_read_uleb128(data, off) else {
+                    ok = false;
+                    break;
+                };
                 encoded_catch_handler.push(addr as u32);
                 off += c;
             }
+            if !ok {
+                break;
+            }
             if h_size <= 0 {
-                let (catch_all_addr, c) = read_uleb128_fast(data, off);
+                let Some((catch_all_addr, c)) = try_read_uleb128(data, off) else {
+                    break;
+                };
                 encoded_catch_handler.push(catch_all_addr as u32);
                 off += c;
             }
@@ -428,12 +457,12 @@ impl<'a> DexHollower<'a> {
             let t_ifs = t_ifs.unwrap();
             let t_class_data = t_class_data.unwrap();
             let t_static = t_static.unwrap();
-            println!("[DexHollower Profiler]");
-            println!("  Interfaces:  {:.2} us", (t_ifs - t_start).as_secs_f64() * 1000000.0);
-            println!("  Class Data:  {:.2} us", (t_class_data - t_ifs).as_secs_f64() * 1000000.0);
-            println!("  Static Vals: {:.2} us", (t_static - t_class_data).as_secs_f64() * 1000000.0);
-            println!("  Debug Info:  {:.2} us", (t_debug - t_static).as_secs_f64() * 1000000.0);
-            println!("  Total:       {:.2} us", (t_debug - t_start).as_secs_f64() * 1000000.0);
+            eprintln!("[DexHollower Profiler]");
+            eprintln!("  Interfaces:  {:.2} us", (t_ifs - t_start).as_secs_f64() * 1000000.0);
+            eprintln!("  Class Data:  {:.2} us", (t_class_data - t_ifs).as_secs_f64() * 1000000.0);
+            eprintln!("  Static Vals: {:.2} us", (t_static - t_class_data).as_secs_f64() * 1000000.0);
+            eprintln!("  Debug Info:  {:.2} us", (t_debug - t_static).as_secs_f64() * 1000000.0);
+            eprintln!("  Total:       {:.2} us", (t_debug - t_start).as_secs_f64() * 1000000.0);
         }
     }
 }

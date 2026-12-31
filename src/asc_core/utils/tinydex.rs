@@ -40,6 +40,17 @@ pub struct DEXHeader {
 
 impl DEXHeader {
     pub fn new(buf: &[u8]) -> Self {
+        if buf.len() < 0x70 {
+            return DEXHeader {
+                strings: (0, 0),
+                types: (0, 0),
+                prototypes: (0, 0),
+                fields: (0, 0),
+                methods: (0, 0),
+                classes: (0, 0),
+                mapoff: 0,
+            };
+        }
         DEXHeader {
             strings: (
                 _STRUCT_I::unpack_from(buf, 0x3C),
@@ -266,9 +277,22 @@ impl DexPrototype {
         if self.parameters_off == 0 {
             return Vec::new();
         }
-        let size = _STRUCT_I::unpack_from(&self.context.buf, self.parameters_off as usize) as usize;
+        let param_off = self.parameters_off as usize;
+        if param_off.checked_add(4).is_none_or(|end| end > self.context.buf.len()) {
+            return Vec::new();
+        }
+        let size = _STRUCT_I::unpack_from(&self.context.buf, param_off) as usize;
+        let Some(end) = size
+            .checked_mul(2)
+            .and_then(|bytes| param_off.checked_add(4)?.checked_add(bytes))
+        else {
+            return Vec::new();
+        };
+        if end > self.context.buf.len() {
+            return Vec::new();
+        }
         let mut params = Vec::with_capacity(size);
-        let mut off = (self.parameters_off + 4) as usize;
+        let mut off = param_off + 4;
         for _ in 0..size {
             let type_idx = _STRUCT_H::unpack_from(&self.context.buf, off) as u32;
             off += 2;
@@ -656,21 +680,6 @@ impl DexContext {
     }
 
     fn get_class_by_idx(context: &Rc<Self>, class_idx: u32) -> DexClass {
-        let mut cache = context.classes_cache.borrow_mut();
-        if cache.is_empty() {
-            let off = context.header.classes.0 as usize;
-            let size = context.header.classes.1;
-            for i in 0..size {
-                let class_def_off = off + i as usize * 32;
-                let type_idx = _STRUCT_I::unpack_from(&context.buf, class_def_off);
-                cache.push(DexClass::new_with_context(
-                    context,
-                    type_idx,
-                    class_def_off as u32,
-                    i,
-                ));
-            }
-        }
         let off = context.header.classes.0 as usize;
         let class_def_off = off + class_idx as usize * 32;
         let type_idx = _STRUCT_I::unpack_from(&context.buf, class_def_off);
@@ -698,7 +707,7 @@ impl DexContext {
             if *string == *fullname {
                 type_idx = mid;
                 break;
-            } else if *string < fullname.to_string() {
+            } else if string.as_str() < fullname {
                 left = mid + 1;
             } else {
                 right = mid - 1;

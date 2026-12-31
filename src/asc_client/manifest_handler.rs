@@ -1,9 +1,10 @@
 // Auth: MG1937
 // Strict 1:1 translation from Python manifest_handler.py
 
-use std::fs;
+use std::fs::File;
 
 use apk_info_axml::AXML;
+use memmap2::MmapOptions;
 use quick_xml::events::Event;
 use quick_xml::{Reader, Writer};
 
@@ -43,7 +44,19 @@ fn _format_xml(xml: &str, pretty: bool) -> Result<String, String> {
 
 /// Get text representation of AndroidManifest.xml from APK
 pub fn get_manifest_xml(apk_path: &str, pretty: bool) -> Result<String, String> {
-    let apk = fs::read(apk_path).map_err(|e| format!("cannot open APK: {}", e))?;
+    let fp = File::open(apk_path).map_err(|e| format!("cannot open APK: {}", e))?;
+    let len = fp
+        .metadata()
+        .map_err(|e| format!("cannot open APK: {}", e))?
+        .len();
+    if len == 0 {
+        return Err("EOCD not found".to_owned());
+    }
+    let apk = unsafe {
+        MmapOptions::new()
+            .map(&fp)
+            .map_err(|e| format!("cannot memory-map APK: {}", e))?
+    };
     let manifest_data = _extract_zip_entry(&apk, "AndroidManifest.xml")?;
 
     _quiet_loguru();

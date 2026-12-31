@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use memmap2::{Mmap, MmapOptions};
 
@@ -13,17 +13,23 @@ use crate::asc_client::dex_container::{
 };
 use crate::asc_core::findrefs::findrefs_manager::FindRefInput;
 
-static _WORKER_APK_MM: OnceLock<Mutex<Option<(String, Arc<Mmap>)>>> = OnceLock::new();
+static _WORKER_APK_MM: OnceLock<Mutex<Option<(String, u64, Option<SystemTime>, Arc<Mmap>)>>> =
+    OnceLock::new();
 
 fn _get_worker_apk_mm(apk_path: &str) -> Result<Arc<Mmap>, String> {
     // One worker handles several DEX entries from the same APK. Reusing its
     // read-only mapping avoids reopening a large archive for every task.
+    let meta = std::fs::metadata(apk_path).map_err(|error| format!("cannot open APK: {error}"))?;
+    let len = meta.len();
+    let mtime = meta.modified().ok();
     let cache = _WORKER_APK_MM.get_or_init(|| Mutex::new(None));
-    let mut cache = cache.lock().unwrap();
-    if let Some((path, mm)) = cache.as_ref() {
-        if path == apk_path {
-            return Ok(Arc::clone(mm));
-        }
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, cached_len, cached_mtime, mm)) = cache.as_ref()
+        && path == apk_path
+        && *cached_len == len
+        && *cached_mtime == mtime
+    {
+        return Ok(Arc::clone(mm));
     }
 
     let fp = File::open(apk_path).map_err(|error| format!("cannot open APK: {error}"))?;
@@ -32,7 +38,7 @@ fn _get_worker_apk_mm(apk_path: &str) -> Result<Arc<Mmap>, String> {
             .map(&fp)
             .map_err(|error| format!("cannot memory-map APK: {error}"))?
     });
-    *cache = Some((apk_path.to_owned(), Arc::clone(&mm)));
+    *cache = Some((apk_path.to_owned(), len, mtime, Arc::clone(&mm)));
     Ok(mm)
 }
 

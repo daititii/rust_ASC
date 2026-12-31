@@ -14,17 +14,6 @@ use crate::asc_core::core::dex::dex_constructor::DexHollower;
 // Auth: MG1937
 // dex builder is gen by LLM, I believe LLM can handle this well.. ;) 20260428
 
-/// Read bytecode from raw DEX buffer at the given code_off
-fn read_bytecode_from_raw(raw: &[u8], code_off: u32) -> Vec<u8> {
-    if code_off == 0 {
-        return Vec::new();
-    }
-    let off = code_off as usize;
-    let insns_size = u16::from_le_bytes([raw[off + 12], raw[off + 13]]) as usize;
-    let insns_start = off + 16;
-    raw[insns_start..insns_start + insns_size * 2].to_vec()
-}
-
 /// Read class_data from raw DEX buffer and return categorized lists of field/method indices with metadata
 fn read_class_data_from_raw(
     raw: &[u8],
@@ -37,54 +26,58 @@ fn read_class_data_from_raw(
         return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
 
-    use crate::asc_core::utils::leb128::read_uleb128_fast;
+    use crate::asc_core::utils::leb128::try_read_uleb128;
     let mut p = class_data_off;
 
-    let (s_f_cnt, c) = read_uleb128_fast(raw, p); p += c;
-    let (i_f_cnt, c) = read_uleb128_fast(raw, p); p += c;
-    let (d_m_cnt, c) = read_uleb128_fast(raw, p); p += c;
-    let (v_m_cnt, c) = read_uleb128_fast(raw, p); p += c;
+    let Some((s_f_cnt, c)) = try_read_uleb128(raw, p) else { return (Vec::new(), Vec::new(), Vec::new(), Vec::new()); }; p += c;
+    let Some((i_f_cnt, c)) = try_read_uleb128(raw, p) else { return (Vec::new(), Vec::new(), Vec::new(), Vec::new()); }; p += c;
+    let Some((d_m_cnt, c)) = try_read_uleb128(raw, p) else { return (Vec::new(), Vec::new(), Vec::new(), Vec::new()); }; p += c;
+    let Some((v_m_cnt, c)) = try_read_uleb128(raw, p) else { return (Vec::new(), Vec::new(), Vec::new(), Vec::new()); }; p += c;
 
-    let mut static_fields = Vec::with_capacity(s_f_cnt as usize);
-    let mut instance_fields = Vec::with_capacity(i_f_cnt as usize);
-    let mut direct_methods = Vec::with_capacity(d_m_cnt as usize);
-    let mut virtual_methods = Vec::with_capacity(v_m_cnt as usize);
+    let mut static_fields = Vec::new();
+    let mut instance_fields = Vec::new();
+    let mut direct_methods = Vec::new();
+    let mut virtual_methods = Vec::new();
 
     // Static fields
     let mut last_idx: u32 = 0;
     for _ in 0..s_f_cnt {
-        let (diff, c) = read_uleb128_fast(raw, p); p += c;
-        last_idx += diff as u32;
-        let (acc, c) = read_uleb128_fast(raw, p); p += c;
+        let Some((diff, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
+        let Some(next) = last_idx.checked_add(diff as u32) else { break; };
+        last_idx = next;
+        let Some((acc, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
         static_fields.push((last_idx, acc as u32));
     }
 
     // Instance fields
     last_idx = 0;
     for _ in 0..i_f_cnt {
-        let (diff, c) = read_uleb128_fast(raw, p); p += c;
-        last_idx += diff as u32;
-        let (acc, c) = read_uleb128_fast(raw, p); p += c;
+        let Some((diff, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
+        let Some(next) = last_idx.checked_add(diff as u32) else { break; };
+        last_idx = next;
+        let Some((acc, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
         instance_fields.push((last_idx, acc as u32));
     }
 
     // Direct methods
     last_idx = 0;
     for _ in 0..d_m_cnt {
-        let (diff, c) = read_uleb128_fast(raw, p); p += c;
-        last_idx += diff as u32;
-        let (acc, c) = read_uleb128_fast(raw, p); p += c;
-        let (code_off, c) = read_uleb128_fast(raw, p); p += c;
+        let Some((diff, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
+        let Some(next) = last_idx.checked_add(diff as u32) else { break; };
+        last_idx = next;
+        let Some((acc, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
+        let Some((code_off, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
         direct_methods.push((last_idx, acc as u32, code_off as u32));
     }
 
     // Virtual methods
     last_idx = 0;
     for _ in 0..v_m_cnt {
-        let (diff, c) = read_uleb128_fast(raw, p); p += c;
-        last_idx += diff as u32;
-        let (acc, c) = read_uleb128_fast(raw, p); p += c;
-        let (code_off, c) = read_uleb128_fast(raw, p); p += c;
+        let Some((diff, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
+        let Some(next) = last_idx.checked_add(diff as u32) else { break; };
+        last_idx = next;
+        let Some((acc, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
+        let Some((code_off, c)) = try_read_uleb128(raw, p) else { break; }; p += c;
         virtual_methods.push((last_idx, acc as u32, code_off as u32));
     }
 
@@ -336,15 +329,18 @@ impl<'a, 'b> DexBuilder<'a, 'b> {
                 bc.clone()
             } else if let Some(&code_off) = method_code_offs.get(&method_idx) {
                 if code_off > 0 {
-                    let off = (code_off as usize + 3) & !3; // align to 4
-                    let insns_size = u32::from_le_bytes([
-                        raw[off + 12],
-                        raw[off + 13],
-                        raw[off + 14],
-                        raw[off + 15],
-                    ]) as usize;
-                    let insns_start = off + 16;
-                    raw[insns_start..insns_start + insns_size * 2].to_vec()
+                    let off = (code_off as usize).saturating_add(3) & !3;
+                    off.checked_add(16)
+                        .and_then(|insns_start| {
+                            let hdr = raw.get(off..insns_start)?;
+                            let insns_size =
+                                u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+                            let insns_end = insns_size
+                                .checked_mul(2)
+                                .and_then(|bytes| insns_start.checked_add(bytes))?;
+                            raw.get(insns_start..insns_end).map(|s| s.to_vec())
+                        })
+                        .unwrap_or_default()
                 } else {
                     Vec::new()
                 }
@@ -400,9 +396,11 @@ impl<'a, 'b> DexBuilder<'a, 'b> {
                 for j in 0..tries_size as usize {
                     let old_handler_off = u16::from_le_bytes([try_item_bytes[j * 8 + 6], try_item_bytes[j * 8 + 7]]) as u32;
                     let new_handler_off = old_to_new_offset.get(&old_handler_off).copied().unwrap_or(old_handler_off);
+                    let new_handler_off = u16::try_from(new_handler_off)
+                        .expect("encoded_catch_handler_list offset exceeds u16::MAX");
 
                     new_try_item_bytes.extend(&try_item_bytes[j * 8..j * 8 + 6]);
-                    new_try_item_bytes.extend((new_handler_off as u16).to_le_bytes());
+                    new_try_item_bytes.extend(new_handler_off.to_le_bytes());
                 }
 
                 self.out.extend(&new_try_item_bytes);
@@ -724,16 +722,16 @@ impl<'a, 'b> DexBuilder<'a, 'b> {
             let t_class_data = t_class_data.unwrap();
             let t_ids = t_ids.unwrap();
             let t_map_list = t_map_list.unwrap();
-            println!("[DexBuilder Profiler]");
-            println!("  String Data: {:.2} us", (t_string_data - t_start).as_secs_f64() * 1000000.0);
-            println!("  Type Lists:  {:.2} us", (t_type_lists - t_string_data).as_secs_f64() * 1000000.0);
-            println!("  Static Vals: {:.2} us", (t_static_values - t_type_lists).as_secs_f64() * 1000000.0);
-            println!("  Code & DBG:  {:.2} us", (t_code_items - t_static_values).as_secs_f64() * 1000000.0);
-            println!("  Class Data:  {:.2} us", (t_class_data - t_code_items).as_secs_f64() * 1000000.0);
-            println!("  IDs:         {:.2} us", (t_ids - t_class_data).as_secs_f64() * 1000000.0);
-            println!("  Map List:    {:.2} us", (t_map_list - t_ids).as_secs_f64() * 1000000.0);
-            println!("  Header:      {:.2} us", (t_header - t_map_list).as_secs_f64() * 1000000.0);
-            println!("  Total Build: {:.2} us", (t_header - t_start).as_secs_f64() * 1000000.0);
+            eprintln!("[DexBuilder Profiler]");
+            eprintln!("  String Data: {:.2} us", (t_string_data - t_start).as_secs_f64() * 1000000.0);
+            eprintln!("  Type Lists:  {:.2} us", (t_type_lists - t_string_data).as_secs_f64() * 1000000.0);
+            eprintln!("  Static Vals: {:.2} us", (t_static_values - t_type_lists).as_secs_f64() * 1000000.0);
+            eprintln!("  Code & DBG:  {:.2} us", (t_code_items - t_static_values).as_secs_f64() * 1000000.0);
+            eprintln!("  Class Data:  {:.2} us", (t_class_data - t_code_items).as_secs_f64() * 1000000.0);
+            eprintln!("  IDs:         {:.2} us", (t_ids - t_class_data).as_secs_f64() * 1000000.0);
+            eprintln!("  Map List:    {:.2} us", (t_map_list - t_ids).as_secs_f64() * 1000000.0);
+            eprintln!("  Header:      {:.2} us", (t_header - t_map_list).as_secs_f64() * 1000000.0);
+            eprintln!("  Total Build: {:.2} us", (t_header - t_start).as_secs_f64() * 1000000.0);
         }
 
         std::mem::take(&mut self.out)

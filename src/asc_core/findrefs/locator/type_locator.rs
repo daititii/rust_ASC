@@ -44,24 +44,47 @@ impl<'a> TypeLocator<'a> {
     }
 
     pub fn _find_type_idx_precisely(&self, clz: &str) -> i32 {
-        let mut left: i32 = 0;
         let (type_ids_off, type_ids_size) = self.base.dex.header.types;
-        let mut right = type_ids_size as i32 - 1;
+        let (_, string_ids_size) = self.base.dex.header.strings;
+        let type_ids_off = type_ids_off as usize;
+        let type_ids_size = type_ids_size as usize;
         let buf = self.base.buf;
+        if type_ids_size == 0
+            || type_ids_size
+                .checked_mul(4)
+                .and_then(|size| type_ids_off.checked_add(size))
+                .is_none_or(|end| end > buf.len())
+        {
+            return -1;
+        }
 
-        while left <= right {
-            let mid = (left + right) >> 1;
-            let desc_idx =
-                _STRUCT_I::unpack_from(buf, (type_ids_off as usize) + ((mid as usize) << 2))
-                    as usize;
-            let desc = &self.base.dex.get_string(desc_idx).value;
+        let mut left = 0usize;
+        let mut right = type_ids_size;
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let desc_idx = _STRUCT_I::unpack_from(buf, type_ids_off + (mid << 2)) as usize;
+            if desc_idx >= string_ids_size as usize {
+                return -1;
+            }
+            let desc = self.base.dex.get_string(desc_idx).value;
             if desc == clz {
-                return mid;
+                return mid as i32;
             }
             if desc.as_str() < clz {
                 left = mid + 1;
             } else {
-                right = mid - 1;
+                right = mid;
+            }
+        }
+        // DEX sorts by UTF-16 code units, while Rust compares Unicode scalar
+        // values; fall back to a linear scan so non-BMP descriptors still match.
+        for mid in 0..type_ids_size {
+            let desc_idx = _STRUCT_I::unpack_from(buf, type_ids_off + (mid << 2)) as usize;
+            if desc_idx >= string_ids_size as usize {
+                continue;
+            }
+            if self.base.dex.get_string(desc_idx).value == clz {
+                return mid as i32;
             }
         }
         -1
@@ -79,6 +102,15 @@ impl<'a> TypeLocator<'a> {
         let (type_ids_off, type_ids_size) = self.base.dex.header.types;
         let (_, string_ids_size) = self.base.dex.header.strings;
         let buf = self.base.buf;
+        if (type_ids_size as usize)
+            .checked_mul(4)
+            .and_then(|size| (type_ids_off as usize).checked_add(size))
+            .is_none_or(|end| end > buf.len())
+        {
+            self.parsed = true;
+            self._debug_log("build_map", t_start, Some(0));
+            return;
+        }
         let mut type_ids_off = type_ids_off as usize;
 
         self.str_offsets = vec![0u32; string_ids_size as usize + 1];
